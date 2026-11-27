@@ -1,0 +1,35 @@
+# Dart / Flutter 构建产物
+.dart_tool/
+.packages
+build/
+*.dill
+*.snapshot
+
+# 编译出来的 agent 二进制
+build/
+fs-agent
+fs-agent.exe
+fs-agent-linux-*
+fs-agent-darwin-*
+
+# 本地配置与凭据
+*.json.tmp
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# 编辑器
+.idea/
+.vscode/
+*.iml
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 测试留下的东西
+*.log
+hs_err_pid*.log
+
+# 参考用的 BaoCode 源码：别人的 GPL-3.0 仓库，不随本项目分发
+baocode/

@@ -1,0 +1,20 @@
+name: fs_client
+description: >-
+  The client side of the FinalShell link: a terminal session over the
+  fs_protocol link. Pure Dart, so it can be tested without Flutter and
+  embedded in the app later.
+version: 0.1.0
+publish_to: none
+resolution: workspace
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  fs_protocol:
+    path: ../fs_protocol
+
+dev_dependencies:
+  fs_agent:
+    path: ../fs_agent
+  test: ^1.25.0

@@ -1,0 +1,3 @@
+tags:
+  e2e:
+    # 起两个真实进程用 stdin/stdout 交叉接线。

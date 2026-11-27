@@ -1,0 +1,13 @@
+name: finalshell_workspace
+publish_to: none
+environment:
+  sdk: ^3.14.0
+
+# Dart pub workspace：各包共享一份依赖解析与 pubspec.lock，
+# 也避免每个子包各跑一次 pub get。
+workspace:
+  - packages/fs_protocol
+  - packages/fs_agent
+  - packages/fs_client
+  - packages/bao_conpty
+  - packages/bao_xterm
