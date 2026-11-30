@@ -10,7 +10,6 @@ import 'package:flutter/widgets.dart';
 
 import 'terminal_selection.dart';
 
-
 /// 终端视图的控制器：滚动、选择、剪贴板。
 class TerminalController extends ChangeNotifier {
   TerminalController({required this.terminal});
@@ -65,6 +64,22 @@ class TerminalController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 全选整个缓冲区（含回滚）。
+  void selectAll() {
+    final buffer = terminal.buffer.active;
+    final length = buffer.length;
+    if (length <= 0) return;
+    final last = length - 1;
+    final text = buffer.getLine(last)?.translateToString(false) ?? '';
+    _selection = TerminalSelection(
+      startRow: 0,
+      startColumn: 0,
+      endRow: last,
+      endColumn: text.length,
+    );
+    notifyListeners();
+  }
+
   /// 选中区域转成文本。
   ///
   /// 语义照 xterm.js 的 `SelectionModel`：先把起点终点**按行列顺序归一化**
@@ -80,13 +95,18 @@ class TerminalController extends ChangeNotifier {
     final buffer = terminal.buffer.active;
 
     // 归一化：哪一端在前。
-    final startsFirst = selection.startRow < selection.endRow ||
+    final startsFirst =
+        selection.startRow < selection.endRow ||
         (selection.startRow == selection.endRow &&
             selection.startColumn <= selection.endColumn);
     final firstRow = startsFirst ? selection.startRow : selection.endRow;
-    final firstColumn = startsFirst ? selection.startColumn : selection.endColumn;
+    final firstColumn = startsFirst
+        ? selection.startColumn
+        : selection.endColumn;
     final lastRow = startsFirst ? selection.endRow : selection.startRow;
-    final lastColumn = startsFirst ? selection.endColumn : selection.startColumn;
+    final lastColumn = startsFirst
+        ? selection.endColumn
+        : selection.startColumn;
 
     final lines = <String>[];
     for (var row = firstRow; row <= lastRow; row++) {
@@ -127,74 +147,5 @@ class TerminalController extends ChangeNotifier {
     } else {
       send(text);
     }
-  }
-}
-
-/// 滚动条：叠在终端右侧。
-class TerminalScrollbar extends StatelessWidget {
-  const TerminalScrollbar({
-    required this.controller,
-    required this.terminal,
-    super.key,
-  });
-
-  final TerminalController controller;
-  final Terminal terminal;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: controller,
-      builder: (context, _) {
-        final buffer = terminal.buffer.active;
-        // 备用屏幕（vim 之类）没有回滚，不显示滚动条。
-        if (buffer.type.contains('alternate')) {
-          return const SizedBox.shrink();
-        }
-        final total = buffer.baseY + 1;
-        if (total <= 1) return const SizedBox.shrink();
-
-        final visibleFraction = (1 / total).clamp(0.05, 1.0);
-        final topFraction = buffer.viewportY / total;
-
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onVerticalDragUpdate: (details) {
-            // 按拖动比例换算成行。
-            final delta = (details.delta.dy / 40 * total).round();
-            if (delta != 0) controller.scroll(delta);
-          },
-          child: Container(
-            width: 10,
-            color: const Color(0x11000000),
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: FractionallySizedBox(
-                heightFactor: visibleFraction,
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    top: 0,
-                    bottom: 0,
-                  ),
-                  child: Transform.translate(
-                    offset: Offset(0, topFraction * 400),
-                    child: Container(
-                      margin: const EdgeInsets.symmetric(
-                        horizontal: 3,
-                        vertical: 1,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0x66FFFFFF),
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
   }
 }

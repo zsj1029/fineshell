@@ -23,6 +23,8 @@ import 'dart:math';
 
 import 'package:fs_protocol/fs_protocol.dart';
 
+import 'procfs.dart';
+
 /// 一次会话。
 class Session {
   Session({
@@ -86,11 +88,9 @@ class Session {
       : const [ProcessSignal.sighup, ProcessSignal.sigterm];
 
   /// 十六进制，客户端生成的：不含任何会指到别的路径的字符。
-  static bool isValidId(String id) =>
-      RegExp(r'^[0-9a-f]{8,64}$').hasMatch(id);
+  static bool isValidId(String id) => RegExp(r'^[0-9a-f]{8,64}$').hasMatch(id);
 
-  static String defaultRunDirectory(String home) =>
-      '$home/.finalshell/run';
+  static String defaultRunDirectory(String home) => '$home/.finalshell/run';
 
   /// socket 可能的位置，按顺序：先 [runDirectory]，再 /tmp 下的目录。
   ///
@@ -107,18 +107,18 @@ class Session {
   String get logPath => '${File(socketPaths.first).parent.path}/$id.log';
 
   static String _uid() {
-    try {
-      return (Process.runSync('id', ['-u']).stdout as String).trim();
-    } on Object {
-      return Platform.environment['USER'] ?? 'user';
-    }
+    // 直接读 /proc/self/status，不调用 `id -u`。
+    final uid = ProcFs().selfUid();
+    if (uid != null) return '$uid';
+    return Platform.environment['USER'] ?? 'user';
   }
 
   /// 建 socket 所在的目录，并且只有当前用户能进。
   static Future<void> _prepareFolder(String socket) async {
     final folder = File(socket).parent;
     await folder.create(recursive: true);
-    await Process.run('chmod', ['700', folder.path]);
+    // chmod(2)，不调用 chmod 命令。0700 = rwx------。
+    Libc.chmod(folder.path, 0x1C0);
     final mode = (await folder.stat()).modeString();
     if (mode != 'rwx------') {
       throw FileSystemException('目录权限不是仅本人（$mode）', folder.path);
@@ -179,9 +179,7 @@ class Session {
         }
       }
       if (socket == null) {
-        stderr.writeln(
-          '[fs-agent] 会话没能启动（见 $logPath），本次连接独立服务',
-        );
+        stderr.writeln('[fs-agent] 会话没能启动（见 $logPath），本次连接独立服务');
         return 1;
       }
     }
@@ -236,7 +234,8 @@ class Session {
 
   static bool _alive(int pid) {
     try {
-      return Process.runSync('kill', ['-0', '$pid']).exitCode == 0;
+      // kill(pid, 0)，不调用 kill 命令。
+      return Libc.exists(pid);
     } on Object {
       return true;
     }
@@ -269,7 +268,11 @@ class Session {
   /// [serve] 用 peer 答复请求；连接来来去去，会话一直在。直到 [grace]
   /// 内没有连接、或通道结束。
   Future<bool> runDaemon({
-    required RpcPeer Function(Stream<String> lines, void Function(String) send)
+    required RpcPeer Function(
+      Stream<String> lines,
+      void Function(String) send,
+      bool Function() linked,
+    )
     serve,
     void Function(String message)? log,
   }) async {
@@ -282,7 +285,7 @@ class Session {
     }
 
     final channel = ResumableChannel(heartbeat: heartbeat);
-    final peer = serve(channel.messages, channel.send);
+    final peer = serve(channel.messages, channel.send, () => channel.linked);
 
     Socket? current;
     Timer? waiting;
@@ -313,11 +316,7 @@ class Session {
       current = socket;
       unawaited(
         channel.attach(
-          ChannelLink(
-            input: input,
-            write: socket.add,
-            close: socket.destroy,
-          ),
+          ChannelLink(input: input, write: socket.add, close: socket.destroy),
         ),
       );
     }

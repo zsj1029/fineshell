@@ -7,7 +7,7 @@ library;
 import 'dart:async';
 
 import 'package:bao_xterm/headless/public/terminal.dart';
-import 'package:finalshell/terminal/terminal_screen.dart';
+import 'package:fineshell/terminal/terminal_screen.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -39,9 +39,7 @@ void main() {
   group('把一行解成样式段', () {
     test('纯文本是一段，用默认前景色', () async {
       final terminal = await _terminalWith('hello');
-      final painter = TerminalLinePainter(
-        palette: TerminalPalette.dark,
-        );
+      final painter = TerminalLinePainter(palette: TerminalPalette.dark);
       final buffer = terminal.buffer.active;
       final line = buffer.getLine(buffer.baseY)!;
       final runs = painter.runs(line, buffer.getNullCell());
@@ -53,10 +51,10 @@ void main() {
 
     test('SGR 换色会产生新的段', () async {
       // \x1b[31m 红色，\x1b[32m 绿色，\x1b[0m 复位。
-      final terminal = await _terminalWith('\x1b[31mred\x1b[32mgreen\x1b[0mplain');
-      final painter = TerminalLinePainter(
-        palette: TerminalPalette.dark,
-        );
+      final terminal = await _terminalWith(
+        '\x1b[31mred\x1b[32mgreen\x1b[0mplain',
+      );
+      final painter = TerminalLinePainter(palette: TerminalPalette.dark);
       final buffer = terminal.buffer.active;
       final line = buffer.getLine(buffer.baseY)!;
       final runs = painter.runs(line, buffer.getNullCell());
@@ -72,12 +70,12 @@ void main() {
 
     test('粗体保留在样式里', () async {
       final terminal = await _terminalWith('\x1b[1mbold\x1b[0m');
-      final painter = TerminalLinePainter(
-        palette: TerminalPalette.dark,
-        );
+      final painter = TerminalLinePainter(palette: TerminalPalette.dark);
       final buffer = terminal.buffer.active;
-      final runs =
-          painter.runs(buffer.getLine(buffer.baseY)!, buffer.getNullCell());
+      final runs = painter.runs(
+        buffer.getLine(buffer.baseY)!,
+        buffer.getNullCell(),
+      );
       expect(
         runs.firstWhere((r) => r.text.startsWith('bold')).style.fontWeight,
         FontWeight.w700,
@@ -86,33 +84,31 @@ void main() {
 
     test('背景色单独成段', () async {
       final terminal = await _terminalWith('\x1b[41mBG\x1b[0m');
-      final painter = TerminalLinePainter(
-        palette: TerminalPalette.dark,
-        );
+      final painter = TerminalLinePainter(palette: TerminalPalette.dark);
       final buffer = terminal.buffer.active;
-      final runs =
-          painter.runs(buffer.getLine(buffer.baseY)!, buffer.getNullCell());
+      final runs = painter.runs(
+        buffer.getLine(buffer.baseY)!,
+        buffer.getNullCell(),
+      );
       final bg = runs.firstWhere((r) => r.text.startsWith('BG'));
       expect(bg.style.backgroundColor, TerminalPalette.dark.palette[1]);
     });
 
     test('反显把前景背景对调', () async {
       final terminal = await _terminalWith('\x1b[7mINV\x1b[0m');
-      final painter = TerminalLinePainter(
-        palette: TerminalPalette.dark,
-        );
+      final painter = TerminalLinePainter(palette: TerminalPalette.dark);
       final buffer = terminal.buffer.active;
-      final runs =
-          painter.runs(buffer.getLine(buffer.baseY)!, buffer.getNullCell());
+      final runs = painter.runs(
+        buffer.getLine(buffer.baseY)!,
+        buffer.getNullCell(),
+      );
       final inv = runs.firstWhere((r) => r.text.startsWith('INV'));
       expect(inv.style.color, TerminalPalette.dark.background);
     });
 
     test('宽字符（CJK）占两格，后半格补空格', () async {
       final terminal = await _terminalWith('中文');
-      final painter = TerminalLinePainter(
-        palette: TerminalPalette.dark,
-        );
+      final painter = TerminalLinePainter(palette: TerminalPalette.dark);
       final buffer = terminal.buffer.active;
       final line = buffer.getLine(buffer.baseY)!;
       final runs = painter.runs(line, buffer.getNullCell());
@@ -160,12 +156,12 @@ void main() {
       final terminal = await _terminalWith(
         '\x1b[38;5;196mP\x1b[38;2;1;2;3mT\x1b[0m',
       );
-      final painter = TerminalLinePainter(
-        palette: TerminalPalette.dark,
-        );
+      final painter = TerminalLinePainter(palette: TerminalPalette.dark);
       final buffer = terminal.buffer.active;
-      final runs =
-          painter.runs(buffer.getLine(buffer.baseY)!, buffer.getNullCell());
+      final runs = painter.runs(
+        buffer.getLine(buffer.baseY)!,
+        buffer.getNullCell(),
+      );
       final p = runs.firstWhere((r) => r.text.startsWith('P'));
       final t = runs.firstWhere((r) => r.text.startsWith('T'));
       expect(p.style.color, const Color.fromARGB(255, 255, 0, 0));

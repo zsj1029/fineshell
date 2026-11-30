@@ -14,6 +14,7 @@ import 'package:fs_protocol/fs_protocol.dart';
 
 import 'files.dart';
 import 'metrics.dart';
+import 'network.dart';
 import 'processes.dart';
 import 'pty.dart';
 import 'pty_session.dart';
@@ -24,8 +25,9 @@ class AgentSession {
   AgentSession({
     required this.peer,
     this.protocolVersion = 1,
-    this.agentVersion = '0.1.0',
+    this.agentVersion = '0.3.9',
     this.maxExecOutputBytes = 8 << 20,
+    this.isLinked,
   }) {
     streams = Streams(peer);
     _register();
@@ -34,6 +36,15 @@ class AgentSession {
   final RpcPeer peer;
   final int protocolVersion;
   final String agentVersion;
+
+  /// 传输现在通不通；守护进程模式下由 socket 那条通道回答，一次性会话
+  /// 没有这个概念（进程活着就是通着）。
+  ///
+  /// 指标、大文件读这些「持续产生数据」的服务靠它决定要不要继续产：
+  /// 断线期间产出的都会堆进通道的未确认队列。
+  final bool Function()? isLinked;
+
+  bool get linked => isLinked?.call() ?? true;
 
   /// `exec` 收集输出的上限，超过就截断并标 `truncated`。
   final int maxExecOutputBytes;
@@ -46,16 +57,21 @@ class AgentSession {
   /// 进程表。
   final ProcessService processes = ProcessService();
 
+  /// 网络页：监听端口与连接。
+  final NetworkService network = NetworkService();
+
   /// 指标采集与推送。
   late final MetricsService metrics = MetricsService(
     peer: peer,
     streams: streams,
+    isLinked: () => linked,
   );
 
   /// 分块读写与遍历（大文件、整个目录）。
   late final TransferService transfer = TransferService(
     peer: peer,
     streams: streams,
+    isLinked: () => linked,
   );
 
   final Map<int, PtySession> _terminals = {};
@@ -69,6 +85,7 @@ class AgentSession {
   void _register() {
     peer.handlers.addAll({
       Methods.hello: _hello,
+      Methods.sessionEnd: _endSession,
       Methods.exec: _exec,
       Methods.execKill: _execKill,
       Methods.ptyOpen: _ptyOpen,
@@ -80,7 +97,20 @@ class AgentSession {
       ...transfer.handlers(),
       ...metrics.handlers(),
       ...processes.handlers(),
+      ...network.handlers(),
     });
+  }
+
+  // ----------------------------------------------------------- session.end
+
+  /// 客户端主动结束会话：答复写出去之后关掉 RPC。
+  ///
+  /// `_runDaemon` 把 `peer.done` 接到通道的结束上，所以这会让守护进程正常
+  /// 退出并删掉 socket，不用等宽限期。用户关应用、切主机时发它；网络断开
+  /// 不会发，仍按宽限期保留。
+  Object? _endSession(Object? params, RpcCall call) {
+    Timer(const Duration(milliseconds: 20), peer.close);
+    return const <String, Object?>{};
   }
 
   // ---------------------------------------------------------------- hello
@@ -91,7 +121,9 @@ class AgentSession {
     final version = request.protocol.negotiate(range);
     if (version == null) {
       throw RpcError(
-RpcError.methodNotFound, '客户端 ${request.protocol} 与本端 $range 无交集');
+        RpcError.methodNotFound,
+        '客户端 ${request.protocol} 与本端 $range 无交集',
+      );
     }
     return HelloResult(
       agent: agentVersion,
@@ -119,15 +151,17 @@ RpcError.methodNotFound, '客户端 ${request.protocol} 与本端 $range 无交�
     final map = _asMap(params, 'exec');
     final command = map['command'];
     if (command is! String || command.isEmpty) {
-      throw const RpcError(
-RpcError.invalidParams, 'exec 需要一个非空的 command');
+      throw const RpcError(RpcError.invalidParams, 'exec 需要一个非空的 command');
     }
     final cwd = map['cwd'] as String?;
     final timeoutMs = (map['timeoutMs'] as num?)?.toInt();
 
     if (cwd != null && !Directory(cwd).existsSync()) {
       throw RpcError(
-RpcError.invalidParams, '目录不存在：$cwd', data: {'type': 'DirectoryNotFound'});
+        RpcError.invalidParams,
+        '目录不存在：$cwd',
+        data: {'type': 'DirectoryNotFound'},
+      );
     }
 
     final isWindows = Platform.isWindows;
@@ -169,8 +203,7 @@ RpcError.invalidParams, '目录不存在：$cwd', data: {'type': 'DirectoryNotFo
         Duration(milliseconds: timeoutMs),
         onTimeout: () {
           process.kill();
-          throw RpcError(
-RpcError.requestCancelled, '命令在 $timeoutMs 毫秒后超时');
+          throw RpcError(RpcError.requestCancelled, '命令在 $timeoutMs 毫秒后超时');
         },
       );
     }
@@ -194,8 +227,7 @@ RpcError.requestCancelled, '命令在 $timeoutMs 毫秒后超时');
     final map = _asMap(params, 'exec.kill');
     final id = (map['id'] as num?)?.toInt();
     if (id == null) {
-      throw const RpcError(
-RpcError.invalidParams, 'exec.kill 需要 id');
+      throw const RpcError(RpcError.invalidParams, 'exec.kill 需要 id');
     }
     _execs.remove(id)?.kill();
     return null;
@@ -241,7 +273,10 @@ RpcError.invalidParams, 'exec.kill 需要 id');
       );
     } on PtyException catch (error) {
       throw RpcError(
-RpcError.applicationError, '终端启动失败：${error.message}', data: {'type': 'PtyStartFailed'});
+        RpcError.applicationError,
+        '终端启动失败：${error.message}',
+        data: {'type': 'PtyStartFailed'},
+      );
     }
     _terminals[id] = session;
     unawaited(
@@ -265,14 +300,15 @@ RpcError.applicationError, '终端启动失败：${error.message}', data: {'type
     final data = map['data'];
     if (data is! String) {
       throw const RpcError(
-RpcError.invalidParams, 'pty.write 需要 base64 的 data');
+        RpcError.invalidParams,
+        'pty.write 需要 base64 的 data',
+      );
     }
     final Uint8List bytes;
     try {
       bytes = base64Decode(data);
     } on FormatException {
-      throw const RpcError(
-RpcError.invalidParams, 'data 不是合法的 base64');
+      throw const RpcError(RpcError.invalidParams, 'data 不是合法的 base64');
     }
     session.writeText(utf8.decode(bytes, allowMalformed: true));
     return null;
@@ -307,7 +343,10 @@ RpcError.invalidParams, 'data 不是合法的 base64');
     final session = id == null ? null : _terminals[id];
     if (session == null) {
       throw RpcError(
-RpcError.invalidParams, '没有编号为 $id 的终端', data: {'type': 'TerminalNotFound'});
+        RpcError.invalidParams,
+        '没有编号为 $id 的终端',
+        data: {'type': 'TerminalNotFound'},
+      );
     }
     return session;
   }

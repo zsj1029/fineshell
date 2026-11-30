@@ -12,13 +12,14 @@ import 'session.dart';
 
 /// agent 端：从通道读，按方法表执行。
 class AgentHost {
-  AgentHost({
-    required ChannelLink link,
-    String agentVersion = '0.1.0',
-  }) {
+  AgentHost({required ChannelLink link, String agentVersion = '0.3.9'}) {
     channel = ResumableChannel();
     peer = RpcPeer(channel.messages, channel.send);
-    session = AgentSession(peer: peer, agentVersion: agentVersion);
+    session = AgentSession(
+      peer: peer,
+      agentVersion: agentVersion,
+      isLinked: () => channel.linked,
+    );
     _attached = channel.attach(link);
     unawaited(peer.done.then((_) => session.shutdown()));
   }

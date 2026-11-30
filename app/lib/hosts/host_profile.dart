@@ -1,8 +1,10 @@
 /// 主机配置：用户保存的连接列表。
 ///
 /// 和 FinalShell 一样，主机是最核心的数据：分组、名称、地址、端口、
-/// 用户名、认证方式、远端 agent 路径。密码这类凭据不放进这个文件
-/// （见下面 [HostProfile.authRef]）。
+/// 用户名、认证方式。密码这类凭据**不落盘**：登录时由 askpass 交给 ssh，
+/// 只在本次会话的内存里缓存（见 `SshAskpass`）。
+///
+/// 远端 agent 不需要配置：首次连接自动上传，见 `AgentBootstrap`。
 library;
 
 import 'dart:convert';
@@ -10,18 +12,9 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart' show ChangeNotifier;
 
-/// 怎么登录。
-enum AuthMethod {
-  /// 交给系统 ssh 自己的配置（`~/.ssh/config`、ssh-agent、默认密钥）。
-  /// 最省事，也是最安全的一种：应用完全不接触凭据。
-  sshConfig,
+import 'auth_method.dart';
 
-  /// 密码。密码本身存在系统凭据库，这里只记一个引用名。
-  password,
-
-  /// 私钥文件。
-  privateKey,
-}
+export 'auth_method.dart';
 
 /// 一台保存下来的主机。
 class HostProfile {
@@ -33,11 +26,10 @@ class HostProfile {
     this.username,
     this.auth = AuthMethod.sshConfig,
     this.privateKeyPath,
-    this.agentPath = 'fs-agent',
     this.group,
     this.color,
     this.lastConnectedAt,
-    this.sessionId,
+    this.lastSessionId,
   });
 
   /// 稳定标识，增删改都不变（用创建时间戳的十六进制）。
@@ -54,9 +46,6 @@ class HostProfile {
   /// [AuthMethod.privateKey] 时用。
   final String? privateKeyPath;
 
-  /// 远端 agent 可执行文件（在 PATH 里就写名字）。
-  final String agentPath;
-
   /// 分组名；null 表示未分组。
   final String? group;
 
@@ -65,11 +54,11 @@ class HostProfile {
 
   final DateTime? lastConnectedAt;
 
-  /// 远端会话 id：重连时要用同一个，否则守护进程会当成另一个会话。
+  /// 上一次连接使用的会话 id。
   ///
-  /// 存在主机配置里而不是内存里：关掉应用再打开，也要能接回原来那个
-  /// 会话（远端的终端、正在跑的命令都还在）。
-  final String? sessionId;
+  /// **只用于清理**，绝不用它恢复会话：下次连接时先让远端杀掉这个 id 的
+  /// 守护进程，避免应用被强杀、`session.end` 没送到时 daemon 越积越多。
+  final String? lastSessionId;
 
   /// ssh 的目标地址：`user@host`，端口不是 22 时用 `-p` 另传。
   String get destination =>
@@ -92,11 +81,10 @@ class HostProfile {
     String? username,
     AuthMethod? auth,
     String? privateKeyPath,
-    String? agentPath,
     String? group,
     int? color,
     DateTime? lastConnectedAt,
-    String? sessionId,
+    String? lastSessionId,
     bool clearGroup = false,
   }) => HostProfile(
     id: id,
@@ -106,11 +94,10 @@ class HostProfile {
     username: username ?? this.username,
     auth: auth ?? this.auth,
     privateKeyPath: privateKeyPath ?? this.privateKeyPath,
-    agentPath: agentPath ?? this.agentPath,
     group: clearGroup ? null : (group ?? this.group),
     color: color ?? this.color,
     lastConnectedAt: lastConnectedAt ?? this.lastConnectedAt,
-    sessionId: sessionId ?? this.sessionId,
+    lastSessionId: lastSessionId ?? this.lastSessionId,
   );
 
   Map<String, Object?> toJson() => {
@@ -121,12 +108,11 @@ class HostProfile {
     if (username != null) 'username': username,
     'auth': auth.name,
     if (privateKeyPath != null) 'privateKeyPath': privateKeyPath,
-    'agentPath': agentPath,
     if (group != null) 'group': group,
     if (color != null) 'color': color,
     if (lastConnectedAt != null)
       'lastConnectedAt': lastConnectedAt!.toUtc().toIso8601String(),
-    if (sessionId != null) 'sessionId': sessionId,
+    if (lastSessionId != null) 'lastSessionId': lastSessionId,
   };
 
   factory HostProfile.fromJson(Map<String, Object?> json) => HostProfile(
@@ -140,13 +126,11 @@ class HostProfile {
       orElse: () => AuthMethod.sshConfig,
     ),
     privateKeyPath: json['privateKeyPath'] as String?,
-    agentPath: json['agentPath'] as String? ?? 'fs-agent',
     group: json['group'] as String?,
     color: (json['color'] as num?)?.toInt(),
-    lastConnectedAt: DateTime.tryParse(
-      json['lastConnectedAt'] as String? ?? '',
-    )?.toLocal(),
-    sessionId: json['sessionId'] as String?,
+    lastConnectedAt: DateTime.tryParse(json['lastConnectedAt'] as String? ?? '')
+        ?.toLocal(),
+    lastSessionId: json['lastSessionId'] as String?,
   );
 
   /// 生成一个不重复的 id：时间戳 + 序号，避免同一毫秒内连续新建撞车。
@@ -163,7 +147,6 @@ class HostProfile {
     int port = 22,
     String? username,
     AuthMethod auth = AuthMethod.sshConfig,
-    String agentPath = 'fs-agent',
     String? group,
   }) => HostProfile(
     id: _newId(),
@@ -172,7 +155,6 @@ class HostProfile {
     port: port,
     username: username,
     auth: auth,
-    agentPath: agentPath,
     group: group,
   );
 }
@@ -331,10 +313,9 @@ class HostList extends ChangeNotifier {
 
   /// 最近连接过的主机（按时间倒序）。
   List<HostProfile> get recent {
-    final connected = _hosts
-        .where((host) => host.lastConnectedAt != null)
-        .toList()
-      ..sort((a, b) => b.lastConnectedAt!.compareTo(a.lastConnectedAt!));
+    final connected =
+        _hosts.where((host) => host.lastConnectedAt != null).toList()
+          ..sort((a, b) => b.lastConnectedAt!.compareTo(a.lastConnectedAt!));
     return connected;
   }
 

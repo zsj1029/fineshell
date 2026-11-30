@@ -6,24 +6,137 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
+import 'commands/command_panel.dart';
+import 'commands/quick_command.dart';
 import 'files/file_manager.dart';
+import 'hosts/host_form.dart';
 import 'hosts/host_list_panel.dart';
 import 'monitor/monitor_page.dart';
+import 'network/network_panel.dart';
 import 'hosts/host_profile.dart';
+import 'security/secret_store.dart';
+import 'session/agent_binaries.dart';
 import 'session/host_session.dart';
+import 'session/input_fanout.dart';
+import 'session/ssh_secrets.dart';
+import 'terminal/command_bar.dart';
 import 'terminal/terminal_screen.dart';
+import 'ui/codicons.dart';
+import 'ui/compact_field.dart';
+import 'ui/ide_button.dart';
+import 'ui/theme_colors.dart';
+
+/// Windows runner 的窗口关闭通道（见 `windows/runner/flutter_window.cpp`）。
+///
+/// 默认 runner 在 WM_CLOSE 时直接销毁窗口，Flutter 的 `onExitRequested`
+/// 根本不会被调用。runner 现在先发 `close`，等这里清理完再 `destroy`。
+const _windowChannel = MethodChannel('fineshell/window');
+
+/// 由当前 `_HomePageState` 注册：关闭前收掉会话。
+Future<void> Function()? _windowCloseHandler;
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  HostSession.debugLog = _logApp;
+  _logApp('app start');
+  _windowChannel.setMethodCallHandler((call) async {
+    if (call.method != 'close') return;
+    try {
+      await (_windowCloseHandler?.call() ?? Future<void>.value());
+    } finally {
+      try {
+        await _windowChannel.invokeMethod<void>('destroy');
+      } on Object {
+        // 窗口可能已经没了。
+      }
+    }
+  });
+  final previous = FlutterError.onError;
+  FlutterError.onError = (details) {
+    (previous ?? FlutterError.presentError).call(details);
+    _logFlutterError(details);
+  };
   runApp(const FinalShellApp());
+}
+
+String _appDataBase() =>
+    Platform.environment['APPDATA'] ??
+    Platform.environment['XDG_CONFIG_HOME'] ??
+    Platform.environment['HOME'] ??
+    Directory.current.path;
+
+/// 追加写应用数据目录下的日志；超过 512 KiB 重来。
+void _appendLog(String name, String text) {
+  final file = File(p.join(_appDataBase(), 'FinalShell', name));
+  file.parent.createSync(recursive: true);
+  if (file.existsSync() && file.lengthSync() > 512 * 1024) {
+    file.deleteSync();
+  }
+  file.writeAsStringSync(text, mode: FileMode.append, flush: true);
+}
+
+/// 连接/退出路径的简短事件日志：`%APPDATA%\FinalShell\app.log`。
+void _logApp(String message) {
+  try {
+    _appendLog('app.log', '${DateTime.now().toIso8601String()} $message\n');
+  } on Object {
+    // 日志写不了不影响界面。
+  }
+}
+
+/// 框架级错误（build/layout/断言）的完整堆栈写到应用数据目录。
+///
+/// 红屏只显示一句话，没有堆栈；复现 `_dependents.isEmpty` 这类框架断言时，
+/// 这个文件是唯一能看出是哪个 widget / InheritedElement 的地方。
+void _logFlutterError(FlutterErrorDetails details) {
+  try {
+    _appendLog(
+      'flutter-errors.log',
+      '==== ${DateTime.now().toIso8601String()} ====\n'
+          '${details.exceptionAsString()}\n'
+          '${details.stack ?? ''}\n\n',
+    );
+  } on Object {
+    // 日志写不了不影响界面。
+  }
+}
+
+/// 关闭第 [closed] 个标签后，活动标签应该是哪一个。
+///
+/// - 关掉最后一个（[remaining] 为 0）时回到 0；
+/// - 关掉当前标签之前的，后面的索引整体前移；
+/// - 其余情况 clamp 到新的最后一个，避免越界。
+int activeTabAfterClose({
+  required int active,
+  required int closed,
+  required int remaining,
+}) {
+  if (remaining <= 0) return 0;
+  var next = active;
+  if (closed < next) next -= 1;
+  return next.clamp(0, remaining - 1);
+}
+
+/// 快捷命令放在同一个数据目录下。
+String _commandsFile() {
+  final base =
+      Platform.environment['APPDATA'] ??
+      Platform.environment['XDG_CONFIG_HOME'] ??
+      Platform.environment['HOME'] ??
+      Directory.current.path;
+  return p.join(base, 'FinalShell', 'commands.json');
 }
 
 /// 配置放在系统的应用数据目录下。
 String _hostsFile() {
-  final base = Platform.environment['APPDATA'] ??
+  final base =
+      Platform.environment['APPDATA'] ??
       Platform.environment['XDG_CONFIG_HOME'] ??
       Platform.environment['HOME'] ??
       Directory.current.path;
@@ -38,9 +151,7 @@ class FinalShellApp extends StatefulWidget {
 }
 
 class _FinalShellAppState extends State<FinalShellApp> {
-  late final HostList _hosts = HostList(
-    store: HostStore(file: _hostsFile),
-  );
+  late final HostList _hosts = HostList(store: HostStore(file: _hostsFile));
 
   @override
   void dispose() {
@@ -51,7 +162,7 @@ class _FinalShellAppState extends State<FinalShellApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'FinalShell',
+      title: 'fineshell',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
@@ -80,101 +191,264 @@ class _HomePageState extends State<HomePage> {
   /// 正在连的主机（显示转圈）。
   String? _connectingId;
 
+  /// 这次连接/本地终端的取消信号；点“取消”时完成它。
+  ConnectCancelToken? _connectCancel;
+
   /// 连接失败的说明。
   String? _error;
 
+  /// 本机钥匙串：保存的主机密码在这里，不进主机配置。
+  late final SecretStore _secrets = systemSecretStore(_appDataBase());
+
+  /// 本次连接保存的密码（有就先用它，不再弹窗）。
+  String? _savedPassword;
+
+  /// 本次连接正在使用这个密码对应的主机 id。
+  String? _secretHostId;
+
+  /// 本次连接已经问过的提示。同一提示再问一次，说明上一次的答案被拒。
+  final Set<String> _askedPrompts = {};
+
   int _activeTab = 0;
+
+  /// 快捷命令：全应用一份，切换主机时保留。
+  late final QuickCommandList _commands = QuickCommandList(
+    store: QuickCommandStore(file: _commandsFile),
+
+    /// 关窗口时先把远端会话结束掉，再让应用退出。
+    ///
+    /// Windows 上由 runner 的 `fineshell/window` 通道触发（见
+    /// `windows/runner/flutter_window.cpp`）——默认 runner 会直接销毁窗口，
+    /// 引擎的退出请求根本到不了这里。`onExitRequested` 只作为其他平台/引擎
+    /// 自己发退出请求时的兜底。
+  );
+  late final AppLifecycleListener _lifecycle;
+
+  @override
+  void initState() {
+    super.initState();
+    _windowCloseHandler = _shutdownForWindowClose;
+    _lifecycle = AppLifecycleListener(
+      onExitRequested: () async {
+        _logApp('exit requested');
+        await _shutdownForWindowClose();
+        return AppExitResponse.exit;
+      },
+    );
+  }
+
+  /// 关窗口前收掉远端会话；最多等 3 秒，网络卡住也不能让窗口关不掉。
+  Future<void> _shutdownForWindowClose() async {
+    _logApp('window close requested');
+    _connectCancel?.cancel();
+    final session = _session;
+    _session = null;
+    await session?.dispose().timeout(
+      const Duration(seconds: 3),
+      onTimeout: () => _logApp('window close dispose timeout'),
+    );
+    _logApp('window close cleanup done');
+  }
 
   @override
   void dispose() {
+    _logApp('home dispose');
+    _windowCloseHandler = null;
+    _connectCancel?.cancel();
+    _lifecycle.dispose();
     _session?.dispose();
+    _commands.dispose();
     super.dispose();
+  }
+
+  /// 连接中/打开本地终端时点取消：立刻收起转圈，ssh 进程由 token 杀掉。
+  void _cancelConnecting() {
+    _connectCancel?.cancel();
+    _connectCancel = null;
+    if (!mounted) return;
+    setState(() {
+      _connectingId = null;
+      _error = null;
+    });
+  }
+
+  /// 切会话前把焦点从旧终端上拿开。
+  ///
+  /// 主要是交互考虑：连接/弹窗期间旧终端不该继续接收键盘。也顺带避免
+  /// 旧终端带着焦点和输入法连接被整块替换。
+  void _clearTerminalFocus() {
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus != null) focus.unfocus();
   }
 
   Future<void> _connect(HostProfile profile) async {
     if (_connectingId != null) return;
+    _clearTerminalFocus();
+    final cancel = ConnectCancelToken();
+    _connectCancel = cancel;
     setState(() {
       _connectingId = profile.id;
       _error = null;
     });
+    // 有保存的密码就直接用。不区分登录方式：即使「跟随 ssh 配置」，
+    // ssh 也可能因为主机要求而询问密码。
+    _askedPrompts.clear();
+    _secretHostId = profile.id;
+    _savedPassword = await _readSavedPassword(profile.id);
+    HostSession? session;
+    var adopted = false;
+    // 新会话 id 先落盘：万一连接中途失败、或应用被强杀，下一次连接
+    // 能用它把遗留的守护进程清掉。它只用于清理，不用来恢复会话。
+    final previousSessionId = profile.lastSessionId;
+    final nextSessionId = HostSession.newSessionId();
+    widget.hosts.update(profile.copyWith(lastSessionId: nextSessionId));
     try {
-      final session = await HostSession.connect(
+      final next = await HostSession.connect(
         profile.destination,
-        agentPath: profile.agentPath,
         port: profile.port,
         privateKeyPath: profile.privateKeyPath,
+        auth: profile.auth,
         onPrompt: _askForSecret,
-        // 用上次的会话 id：遥感端那个会话可能还在（应用关掉后守护进程
-        // 会继续跑一段宽限期），接回去能拿回原来的终端。
-        sessionId: profile.sessionId,
+        // 每次连接都是新会话。远端没有 agent 时先自动上传；开发时可以用
+        // FS_REMOTE_AGENT 指到手动放上去的二进制。
+        binaries: const AssetAgentBinaries(),
+        agentOverride: Platform.environment['FS_REMOTE_AGENT'],
+        cancel: cancel,
+        sessionId: nextSessionId,
+        cleanupSessionId: previousSessionId,
       );
-      await session.openTerminal(columns: 110, rows: 32);
-      if (!mounted) {
-        await session.dispose();
+      session = next;
+      // 用户刚点了取消：连接可能已经完成，也不能把它留下。
+      if (cancel.isCancelled) {
+        await next.dispose();
+        return;
+      }
+      await next.openTerminal(columns: 110, rows: 32);
+      if (!mounted || cancel.isCancelled) {
+        await next.dispose();
         return;
       }
       await _session?.dispose();
-      if (!mounted) return;
+      if (!mounted || cancel.isCancelled) {
+        await next.dispose();
+        return;
+      }
       setState(() {
-        _session = session;
+        _session = next;
         _activeTab = 0;
         _connectingId = null;
       });
+      adopted = true;
       widget.hosts.markConnected(profile.id);
-      // 记下会话 id，下次重连要用同一个。
-      if (profile.sessionId != session.sessionId) {
-        widget.hosts.update(profile.copyWith(sessionId: session.sessionId));
-      }
     } on Object catch (error) {
+      // 握手成功但后续失败（比如开终端）时，新会话不能留在远端。
+      if (!adopted) await session?.dispose();
+      // 用户点了取消：这不是错误，转圈已经收起来了。
+      if (cancel.isCancelled) return;
       if (!mounted) return;
       setState(() {
         _connectingId = null;
-        _error = '$error';
+        _error = _friendlyConnectError(error);
       });
+    } finally {
+      if (identical(_connectCancel, cancel)) _connectCancel = null;
     }
   }
 
+  /// 把底层超时异常换成能看懂的提示（旧构建会直接显示
+  /// `TimeoutException ... Future not completed`）。
+  static String _friendlyConnectError(Object error) {
+    if (error is TimeoutException) {
+      final detail = error.message?.trim();
+      return detail == null || detail.isEmpty
+          ? '连接超时：远端没有在预期时间内响应。'
+          : '连接超时：$detail';
+    }
+    return '$error';
+  }
+
   /// ssh 需要密码或确认指纹时弹窗。
+  ///
+  /// **不要**在这里建 `TextEditingController` 再在 `showDialog` 返回后
+  /// dispose：`showDialog` 的 Future 在路由 pop 时就完成，退场动画期间
+  /// TextField 还会重建一次，那时 controller 已经 dispose，会连锁触发
+  /// `TextEditingController was used after being disposed` 和框架的
+  /// `_dependents.isEmpty` 断言。用局部变量接输入值，生命周期交给
+  /// TextField 自己管。
   Future<String?> _askForSecret(String prompt) async {
     if (!mounted) return null;
-    final controller = TextEditingController();
+    final keepable = keepablePrompt(prompt);
+    // 同一提示再问一次，说明上一次的答案被拒（ssh 的 retry）。
+    final retry = keepable && !_askedPrompts.add(prompt);
+    final saved = _savedPassword;
+    if (keepable && saved != null) {
+      if (!retry) return saved;
+      // 保存的密码被拒：删掉，改成问用户。
+      _savedPassword = null;
+      unawaited(_forgetSavedPassword());
+    }
+    if (!keepable) _askedPrompts.add(prompt);
+
+    final answer = await showDialog<({String value, bool remember})>(
+      context: context,
+      builder: (_) => _SecretPromptDialog(
+        prompt: prompt,
+        canSave: keepable && _secrets.available,
+      ),
+    );
+    if (answer == null) return null;
+    if (answer.remember && keepable && _secretHostId != null) {
+      unawaited(_savePassword(_secretHostId!, answer.value));
+    }
+    return answer.value;
+  }
+
+  /// 读保存的密码；钥匙串出错当作没有（不阻塞连接）。
+  Future<String?> _readSavedPassword(String hostId) async {
     try {
-      return await showDialog<String>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('ssh 需要输入'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(prompt, style: const TextStyle(fontSize: 12)),
-              const SizedBox(height: 12),
-              TextField(
-                controller: controller,
-                autofocus: true,
-                obscureText: true,
-                onSubmitted: (value) => Navigator.of(context).pop(value),
-                decoration: const InputDecoration(
-                  labelText: '密码 / 口令',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(controller.text),
-              child: const Text('确定'),
-            ),
-          ],
-        ),
-      );
-    } finally {
-      controller.dispose();
+      return await _secrets.read(hostSecretId(hostId));
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<bool> _hasSavedPassword(String hostId) async =>
+      await _readSavedPassword(hostId) != null;
+
+  Future<void> _savePassword(String hostId, String password) async {
+    try {
+      await _secrets.write(hostSecretId(hostId), password);
+    } on Object catch (error) {
+      _showMessage('密码没有保存：$error');
+    }
+  }
+
+  Future<void> _forgetSavedPassword() async {
+    final hostId = _secretHostId;
+    if (hostId == null) return;
+    try {
+      await _secrets.delete(hostSecretId(hostId));
+    } on Object {
+      // 删不掉就下次再删。
+    }
+  }
+
+  void _showMessage(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  /// 表单保存后处理密码：新的写进钥匙串，取消勾选的删掉。
+  Future<void> _applyPassword(HostFormResult result) async {
+    final id = hostSecretId(result.profile.id);
+    try {
+      if (result.clearPassword) await _secrets.delete(id);
+      final password = result.password;
+      if (password != null && password.isNotEmpty) {
+        await _secrets.write(id, password);
+      }
+    } on Object catch (error) {
+      _showMessage('密码没有保存：$error');
     }
   }
 
@@ -183,70 +457,98 @@ class _HomePageState extends State<HomePage> {
   /// agent 的路径按顺序找：环境变量 FS_AGENT、仓库 build 目录、PATH 里的
   /// fs-agent。找不到时给出明确的构建提示，而不是一个「进程启动失败」。
   Future<void> _openLocalTerminal() async {
+    _clearTerminalFocus();
+    final cancel = ConnectCancelToken();
+    _connectCancel = cancel;
     setState(() {
       _connectingId = '__local__';
       _error = null;
     });
+    HostSession? session;
+    var adopted = false;
     try {
-      final session = await HostSession.connectLocal(
-        agentExecutable: _localAgentPath(),
+      final next = await HostSession.connectLocal(
+        agentExecutable: await _localAgentPath(),
+        cancel: cancel,
       );
-      await session.openTerminal(columns: 110, rows: 32);
-      if (!mounted) {
-        await session.dispose();
+      session = next;
+      if (cancel.isCancelled) {
+        await next.dispose();
+        return;
+      }
+      await next.openTerminal(columns: 110, rows: 32);
+      if (!mounted || cancel.isCancelled) {
+        await next.dispose();
         return;
       }
       await _session?.dispose();
-      if (!mounted) return;
+      if (!mounted || cancel.isCancelled) {
+        await next.dispose();
+        return;
+      }
       setState(() {
-        _session = session;
+        _session = next;
         _activeTab = 0;
         _connectingId = null;
       });
+      adopted = true;
     } on Object catch (error) {
+      if (!adopted) await session?.dispose();
+      if (cancel.isCancelled) return;
       if (!mounted) return;
       setState(() {
         _connectingId = null;
-        _error = '打开本地终端失败：$error\n'
-            '先执行 dart run tool/build_agent.dart 生成 agent，'
-            '或设置环境变量 FS_AGENT 指向它。';
+        _error =
+            '打开本地终端失败：${_friendlyConnectError(error)}\n'
+            '本地 agent 打包在应用资源里；开发时先运行 '
+            'packages/fs_agent 的 build_agent.dart，再运行 '
+            'app/tool/collect_agents.dart，或用 FS_AGENT 指定可执行文件。';
       });
+    } finally {
+      if (identical(_connectCancel, cancel)) _connectCancel = null;
     }
   }
 
-  static String _localAgentPath() {
+  static Future<String> _localAgentPath() async {
     final fromEnvironment = Platform.environment['FS_AGENT'];
     if (fromEnvironment != null &&
         fromEnvironment.isNotEmpty &&
         File(fromEnvironment).existsSync()) {
       return fromEnvironment;
     }
-    final name = Platform.isWindows ? 'fs-agent.exe' : 'fs-agent';
-    for (final candidate in [
-      p.join(Directory.current.path, '..', 'build', name),
-      p.join(Directory.current.path, 'build', name),
-    ]) {
-      if (File(candidate).existsSync()) return candidate;
+    try {
+      // 打包进资源的本机 agent：第一次用的时候落到用户数据目录，
+      // 之后直接执行（Process.start 不能从 Flutter 资源里跑）。
+      return await const AssetAgentBinaries().ensureLocalAgent();
+    } on Object {
+      // 开发环境里资源可能还没收集：让 Process.start 去 PATH 里找，
+      // 失败时上面的错误提示会说明怎么生成。
+      return Platform.isWindows ? 'fs-agent.exe' : 'fs-agent';
     }
-    return 'fs-agent';
   }
 
   Future<void> _newHost() async {
-    final profile = await showDialog<HostProfile>(
-      context: context,
-      builder: (_) => const HostFormDialog(),
+    final result = await showHostForm(
+      context,
+      secretsAvailable: _secrets.available,
     );
-    if (profile == null) return;
-    widget.hosts.add(profile);
+    if (result == null) return;
+    widget.hosts.add(result.profile);
+    await _applyPassword(result);
   }
 
   Future<void> _editHost(HostProfile profile) async {
-    final updated = await showDialog<HostProfile>(
-      context: context,
-      builder: (_) => HostFormDialog(initial: profile),
+    final hasSaved = await _hasSavedPassword(profile.id);
+    if (!mounted) return;
+    final result = await showHostForm(
+      context,
+      initial: profile,
+      hasSavedPassword: hasSaved,
+      secretsAvailable: _secrets.available,
     );
-    if (updated == null) return;
-    widget.hosts.update(updated);
+    if (result == null) return;
+    widget.hosts.update(result.profile);
+    await _applyPassword(result);
   }
 
   Future<void> _deleteHost(HostProfile profile) async {
@@ -267,7 +569,15 @@ class _HomePageState extends State<HomePage> {
         ],
       ),
     );
-    if (confirmed ?? false) widget.hosts.remove(profile.id);
+    if (confirmed ?? false) {
+      widget.hosts.remove(profile.id);
+      // 主机没了，它保存的密码也不该留着。
+      try {
+        await _secrets.delete(hostSecretId(profile.id));
+      } on Object {
+        // 删不掉不影响删除主机。
+      }
+    }
   }
 
   Future<void> _newTerminal() async {
@@ -278,15 +588,13 @@ class _HomePageState extends State<HomePage> {
       setState(() => _activeTab = session.terminals.length - 1);
     } on Object catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('开终端失败：$error')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('开终端失败：$error')));
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       body: Row(
         children: [
@@ -294,7 +602,7 @@ class _HomePageState extends State<HomePage> {
           SizedBox(
             width: 260,
             child: Container(
-              color: scheme.surfaceContainerLow,
+              color: themeColors['sideBar.background'],
               child: Column(
                 children: [
                   Expanded(
@@ -307,16 +615,52 @@ class _HomePageState extends State<HomePage> {
                       onNew: _newHost,
                     ),
                   ),
+                  // 连接中：给一个明确的取消入口，不用干等超时。
+                  if (_connectingId != null)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      color: themeColors['statusBar.background'],
+                      child: Row(
+                        children: [
+                          const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _connectingId == '__local__'
+                                  ? '正在打开本地终端…'
+                                  : '正在连接…',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: themeColors['statusBar.foreground'],
+                              ),
+                            ),
+                          ),
+                          IdeButton(
+                            label: '取消',
+                            secondary: true,
+                            onPressed: _cancelConnecting,
+                          ),
+                        ],
+                      ),
+                    ),
                   if (_error != null)
                     Container(
                       width: double.infinity,
                       padding: const EdgeInsets.all(10),
-                      color: scheme.errorContainer,
+                      color: themeColors['sideBar.background'],
                       child: SelectableText(
                         _error!,
                         style: TextStyle(
                           fontSize: 11,
-                          color: scheme.onErrorContainer,
+                          color: themeColors['errorForeground'],
                         ),
                       ),
                     ),
@@ -324,7 +668,7 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
           ),
-          const VerticalDivider(width: 1),
+          VerticalDivider(width: 1, color: themeColors['sideBar.border']),
           // ---- 右侧：终端 ----
           Expanded(
             child: _session == null
@@ -333,18 +677,27 @@ class _HomePageState extends State<HomePage> {
                     onLocalTerminal: _openLocalTerminal,
                   )
                 : _TerminalArea(
+                    // 换会话（切主机 / 重新连接）时整个区域重建：
+                    // 否则旧 State 还在监听旧 session.changes，监控页和
+                    // 文件页也会把新 session 当成旧的在用。
+                    key: ValueKey(_session!.sessionId),
                     session: _session!,
+                    commands: _commands,
                     activeTab: _activeTab,
                     onSelectTab: (index) => setState(() => _activeTab = index),
                     onNewTerminal: _newTerminal,
                     onCloseTerminal: (index) async {
                       final session = _session!;
+                      if (index < 0 || index >= session.terminals.length) {
+                        return;
+                      }
                       await session.closeTerminal(session.terminals[index]);
-                      if (!mounted) return;
+                      if (!mounted || !identical(_session, session)) return;
                       setState(() {
-                        _activeTab = _activeTab.clamp(
-                          0,
-                          session.terminals.length - 1,
+                        _activeTab = activeTabAfterClose(
+                          active: _activeTab,
+                          closed: index,
+                          remaining: session.terminals.length,
                         );
                       });
                     },
@@ -375,7 +728,7 @@ class _Welcome extends StatelessWidget {
           Text('从左边选一台主机连接', style: TextStyle(color: scheme.onSurfaceVariant)),
           const SizedBox(height: 8),
           Text(
-            '远端需要已装好 fs-agent',
+            '首次连接会自动上传远端 agent，不需要手动安装',
             style: TextStyle(fontSize: 12, color: scheme.outline),
           ),
           const SizedBox(height: 20),
@@ -405,13 +758,16 @@ class _Welcome extends StatelessWidget {
 class _TerminalArea extends StatefulWidget {
   const _TerminalArea({
     required this.session,
+    required this.commands,
     required this.activeTab,
     required this.onSelectTab,
     required this.onNewTerminal,
     required this.onCloseTerminal,
+    super.key,
   });
 
   final HostSession session;
+  final QuickCommandList commands;
   final int activeTab;
   final void Function(int index) onSelectTab;
   final VoidCallback onNewTerminal;
@@ -422,12 +778,36 @@ class _TerminalArea extends StatefulWidget {
 }
 
 /// 主区域显示什么。
-enum WorkMode { terminal, files, monitor }
+enum WorkMode { terminal, commands, files, monitor, network }
 
 class _TerminalAreaState extends State<_TerminalArea> {
   StreamSubscription<void>? _changes;
 
   WorkMode _mode = WorkMode.terminal;
+
+  /// 同步输入：开启时，敲的内容发给会话里的所有终端。
+  bool _syncInput = false;
+
+  /// 来自某个终端的输入（键盘、粘贴、命令栏）。同步开启时扇出到所有终端。
+  void _writeFrom(SessionTerminal source, String data) {
+    fanOutInput<SessionTerminal>(
+      source: source,
+      all: widget.session.terminals,
+      sync: _syncInput,
+      write: (target) => target.write(data),
+    );
+  }
+
+  /// 快捷命令：发到当前终端，然后切回终端看结果。
+  void _runCommand(String command) {
+    final terminals = widget.session.terminals;
+    if (terminals.isEmpty) return;
+    final index = widget.activeTab < terminals.length
+        ? widget.activeTab
+        : terminals.length - 1;
+    _writeFrom(terminals[index], '$command\r');
+    setState(() => _mode = WorkMode.terminal);
+  }
 
   @override
   void initState() {
@@ -447,14 +827,13 @@ class _TerminalAreaState extends State<_TerminalArea> {
   Widget build(BuildContext context) {
     final session = widget.session;
     final terminals = session.terminals;
-    final scheme = Theme.of(context).colorScheme;
 
     return Column(
       children: [
         // ---- 标签条 ----
         Container(
-          height: 38,
-          color: scheme.surfaceContainer,
+          height: 35,
+          color: themeColors['editorGroupHeader.tabsBackground'],
           child: Row(
             children: [
               for (final mode in WorkMode.values) ...[
@@ -464,7 +843,7 @@ class _TerminalAreaState extends State<_TerminalArea> {
                   onTap: () => setState(() => _mode = mode),
                 ),
               ],
-              const VerticalDivider(width: 1, indent: 8, endIndent: 8),
+              const SizedBox(width: 6),
               Expanded(
                 child: ListView(
                   scrollDirection: Axis.horizontal,
@@ -479,59 +858,96 @@ class _TerminalAreaState extends State<_TerminalArea> {
                   ],
                 ),
               ),
-              IconButton(
+              IdeButton(
+                label: '',
+                icon: Codicons.add,
+                secondary: true,
                 onPressed: widget.onNewTerminal,
-                icon: const Icon(Icons.add, size: 18),
-                tooltip: '新终端',
-                visualDensity: VisualDensity.compact,
               ),
-              const SizedBox(width: 4),
+              const SizedBox(width: 6),
+              IdeButton(
+                label: _syncInput ? '同步输入：开' : '同步输入：关',
+                icon: Codicons.sync,
+                secondary: !_syncInput,
+                onPressed: () => setState(() => _syncInput = !_syncInput),
+              ),
+              const SizedBox(width: 8),
             ],
           ),
         ),
-        const Divider(height: 1),
+        Container(height: 1, color: themeColors['editorGroup.border']),
         // ---- 内容区 ----
         Expanded(
           child: switch (_mode) {
+            WorkMode.commands => CommandPanel(
+              commands: widget.commands,
+              onRun: _runCommand,
+            ),
             WorkMode.files => FileManagerPage(session: session),
             WorkMode.monitor => MonitorPage(session: session),
-            WorkMode.terminal => terminals.isEmpty
-              ? Center(
-                  child: Text(
-                    '还没有终端',
-                    style: TextStyle(color: scheme.outline),
-                  ),
-                )
-              : IndexedStack(
-                  index: widget.activeTab.clamp(0, terminals.length - 1),
-                  children: [
-                    for (final terminal in terminals)
-                      _TerminalView(terminal: terminal),
-                  ],
-                ),
+            WorkMode.network => NetworkPanel(session: session),
+            WorkMode.terminal =>
+              terminals.isEmpty
+                  ? Center(
+                      child: Text(
+                        '还没有终端',
+                        style: TextStyle(
+                          color: themeColors['descriptionForeground'],
+                        ),
+                      ),
+                    )
+                  : IndexedStack(
+                      index: widget.activeTab.clamp(0, terminals.length - 1),
+                      children: [
+                        for (final terminal in terminals)
+                          _TerminalView(
+                            key: ValueKey(terminal.id),
+                            terminal: terminal,
+                            onWrite: (data) => _writeFrom(terminal, data),
+                          ),
+                      ],
+                    ),
           },
         ),
         // ---- 状态栏 ----
         Container(
           height: 24,
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          color: scheme.surfaceContainerHigh,
+          color: themeColors['statusBar.background'],
           child: Row(
             children: [
               Icon(
                 session.connected ? Icons.circle : Icons.error,
                 size: 8,
-                color: session.connected ? Colors.green : scheme.error,
+                color: session.connected
+                    ? Colors.green
+                    : themeColors['errorForeground'],
               ),
               const SizedBox(width: 6),
               Text(
                 session.error ?? session.host,
-                style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: themeColors['statusBar.foreground'],
+                ),
               ),
+              if (_syncInput) ...[
+                const SizedBox(width: 12),
+                Text(
+                  '同步输入中（${terminals.length} 个终端）',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: themeColors['statusBar.foreground'],
+                  ),
+                ),
+              ],
               const Spacer(),
               Text(
-                'FinalShell 0.1.0',
-                style: TextStyle(fontSize: 11, color: scheme.outline),
+                'fineshell 0.1.0 · ',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: themeColors['statusBar.foreground'],
+                ),
               ),
             ],
           ),
@@ -555,28 +971,35 @@ class _ModeButton extends StatelessWidget {
 
   static const _icons = {
     WorkMode.terminal: Icons.terminal,
+    WorkMode.commands: Icons.bolt,
     WorkMode.files: Icons.folder_open,
     WorkMode.monitor: Icons.monitor_heart_outlined,
+    WorkMode.network: Icons.hub_outlined,
   };
 
   static const _labels = {
     WorkMode.terminal: '终端',
+    WorkMode.commands: '命令',
     WorkMode.files: '文件',
     WorkMode.monitor: '监控',
+    WorkMode.network: '网络',
   };
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final active = themeColors['tab.activeForeground'];
+    final inactive = themeColors['tab.inactiveForeground'];
     return InkWell(
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
-          color: selected ? scheme.primary.withValues(alpha: 0.15) : null,
+          color: selected
+              ? themeColors['tab.activeBackground']
+              : themeColors['tab.inactiveBackground'],
           border: Border(
             bottom: BorderSide(
-              color: selected ? scheme.primary : Colors.transparent,
+              color: selected ? themeColors['focusBorder'] : Colors.transparent,
               width: 2,
             ),
           ),
@@ -584,17 +1007,13 @@ class _ModeButton extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              _icons[mode],
-              size: 14,
-              color: selected ? scheme.primary : scheme.onSurfaceVariant,
-            ),
+            Icon(_icons[mode], size: 14, color: selected ? active : inactive),
             const SizedBox(width: 5),
             Text(
               _labels[mode]!,
               style: TextStyle(
                 fontSize: 12,
-                color: selected ? scheme.primary : scheme.onSurfaceVariant,
+                color: selected ? active : inactive,
               ),
             ),
           ],
@@ -619,29 +1038,40 @@ class _Tab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final active = themeColors['tab.activeForeground'];
+    final inactive = themeColors['tab.inactiveForeground'];
     return InkWell(
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.only(left: 14, right: 2),
         decoration: BoxDecoration(
-          color: selected ? scheme.surface : Colors.transparent,
+          color: selected
+              ? themeColors['tab.activeBackground']
+              : themeColors['tab.inactiveBackground'],
           border: Border(
-            bottom: BorderSide(
-              color: selected ? scheme.primary : Colors.transparent,
-              width: 2,
+            top: BorderSide(
+              color: selected
+                  ? themeColors['tab.activeBorderTop']
+                  : Colors.transparent,
+              width: 1,
             ),
+            right: BorderSide(color: themeColors['tab.border']),
           ),
         ),
         child: Row(
           children: [
-            Text(label, style: const TextStyle(fontSize: 12)),
-            IconButton(
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                color: selected ? active : inactive,
+              ),
+            ),
+            IdeButton(
+              label: '',
+              icon: Codicons.close,
+              padding: const EdgeInsets.all(2),
               onPressed: onClose,
-              icon: const Icon(Icons.close, size: 13),
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-              padding: EdgeInsets.zero,
             ),
           ],
         ),
@@ -652,9 +1082,16 @@ class _Tab extends StatelessWidget {
 
 /// 一个终端：屏幕 + 接上远端。
 class _TerminalView extends StatefulWidget {
-  const _TerminalView({required this.terminal});
+  const _TerminalView({
+    required this.terminal,
+    required this.onWrite,
+    super.key,
+  });
 
   final SessionTerminal terminal;
+
+  /// 这个终端的输入去哪：由终端区决定（同步开启时会扇出）。
+  final void Function(String data) onWrite;
 
   @override
   State<_TerminalView> createState() => _TerminalViewState();
@@ -662,6 +1099,9 @@ class _TerminalView extends StatefulWidget {
 
 class _TerminalViewState extends State<_TerminalView> {
   final FocusNode _focus = FocusNode();
+
+  /// 用来在命令输入栏提交时，在终端的缩略图上标出这一行。
+  final GlobalKey<TerminalScreenState> _screenKey = GlobalKey();
 
   @override
   void dispose() {
@@ -671,11 +1111,144 @@ class _TerminalViewState extends State<_TerminalView> {
 
   @override
   Widget build(BuildContext context) {
-    return TerminalScreen(
-      terminal: widget.terminal.terminal,
-      focusNode: _focus,
-      onData: widget.terminal.write,
-      onResize: widget.terminal.resize,
+    return Column(
+      children: [
+        Expanded(
+          child: TerminalScreen(
+            key: _screenKey,
+            terminal: widget.terminal.terminal,
+            focusNode: _focus,
+            onData: widget.onWrite,
+            onResize: widget.terminal.resize,
+          ),
+        ),
+        CommandBar(
+          onSubmit: (data) {
+            // 只把命令本身记进标记（去掉结尾的回车）。
+            var command = data;
+            while (command.isNotEmpty &&
+                (command.codeUnitAt(command.length - 1) == 13 ||
+                    command.codeUnitAt(command.length - 1) == 10)) {
+              command = command.substring(0, command.length - 1);
+            }
+            _screenKey.currentState?.noteCommandLine(command);
+            widget.onWrite(data);
+          },
+          terminalFocus: _focus,
+        ),
+      ],
+    );
+  }
+}
+
+/// ssh 要密码/口令时的紧凑对话框（BaoCode 样式）。
+///
+/// 返回值里的 `remember` 表示用户勾了「保存密码」。
+class _SecretPromptDialog extends StatefulWidget {
+  const _SecretPromptDialog({required this.prompt, required this.canSave});
+
+  final String prompt;
+  final bool canSave;
+
+  @override
+  State<_SecretPromptDialog> createState() => _SecretPromptDialogState();
+}
+
+class _SecretPromptDialogState extends State<_SecretPromptDialog> {
+  final TextEditingController _value = TextEditingController();
+  bool _remember = false;
+  bool _show = false;
+
+  @override
+  void dispose() {
+    _value.dispose();
+    super.dispose();
+  }
+
+  void _submit() =>
+      Navigator.of(context)
+          .pop((value: _value.text, remember: widget.canSave && _remember));
+
+  @override
+  Widget build(BuildContext context) {
+    // 对话框路由不在 Scaffold 的 Material 之下，输入框需要一层透明 Material。
+    return Material(
+      type: MaterialType.transparency,
+      child: Center(
+        child: Container(
+          width: 380,
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+          decoration: BoxDecoration(
+            color: themeColors['editorWidget.background'],
+            border: Border.all(color: themeColors['widget.border']),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    'ssh 需要输入',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: themeColors['foreground'],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                widget.prompt,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: themeColors['descriptionForeground'],
+                ),
+              ),
+              const SizedBox(height: 8),
+              CompactField(
+                controller: _value,
+                hint: '密码 / 口令',
+                obscure: !_show,
+                autofocus: true,
+                onSubmitted: (_) => _submit(),
+                suffix: IdeButton(
+                  label: _show ? '隐藏' : '显示',
+                  secondary: true,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  onPressed: () => setState(() => _show = !_show),
+                ),
+              ),
+              if (widget.canSave) ...[
+                const SizedBox(height: 8),
+                CompactCheckbox(
+                  value: _remember,
+                  onChanged: (value) => setState(() => _remember = value),
+                  label: '保存密码（加密保存在本机）',
+                ),
+              ],
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  IdeButton(
+                    label: '取消',
+                    secondary: true,
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  const SizedBox(width: 8),
+                  IdeButton(label: '确定', onPressed: _submit),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

@@ -45,6 +45,7 @@ import 'package:fs_client/fs_client.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../session/host_session.dart';
+import 'process_detail_panel.dart';
 
 /// 监控页：左栏概览 + 主区域进程表。
 class MonitorPage extends StatefulWidget {
@@ -85,8 +86,85 @@ class _MonitorPageState extends State<MonitorPage> {
 
   // ---- 进程表 ----
   List<ProcessInfo> _processes = const [];
-  String _processSort = 'cpu';
+
+  /// 选中的进程与它的详情（点进程表的一行打开）。
+  int? _selectedPid;
+  ProcessDetail? _detail;
+  String? _detailError;
+  bool _detailLoading = false;
+
+  /// 选中一行：再点一次关掉。详情异步取，回来时若已换了选中项就丢弃。
+  Future<void> _selectProcess(int pid) async {
+    if (_selectedPid == pid) {
+      setState(() => _selectedPid = null);
+      return;
+    }
+    setState(() {
+      _selectedPid = pid;
+      _detail = null;
+      _detailError = null;
+      _detailLoading = true;
+    });
+    try {
+      final detail = await widget.session.client.processDetail(pid);
+      if (!mounted || _selectedPid != pid) return;
+      setState(() {
+        _detail = detail;
+        _detailLoading = false;
+      });
+    } on Object catch (error) {
+      if (!mounted || _selectedPid != pid) return;
+      setState(() {
+        _detailError = '$error';
+        _detailLoading = false;
+      });
+    }
+  }
+
+  DiskSort _diskSort = DiskSort.usage;
+  bool _diskAscending = false;
+
+  /// 进程表各列宽度（表头可拖拽调整）。
+  final Map<ProcessColumn, double> _columnWidths = {
+    ProcessColumn.pid: 70,
+    ProcessColumn.user: 80,
+    ProcessColumn.memory: 76,
+    ProcessColumn.cpu: 64,
+    ProcessColumn.path: 180,
+  };
+
+  void _resizeColumn(ProcessColumn column, double delta) {
+    final current = _columnWidths[column] ?? 70;
+    setState(() {
+      _columnWidths[column] = (current + delta).clamp(40.0, 400.0);
+    });
+  }
+
+  void _setDiskSort(DiskSort sort) => setState(() {
+    if (_diskSort == sort) {
+      _diskAscending = !_diskAscending;
+    } else {
+      _diskSort = sort;
+      _diskAscending = true;
+    }
+  });
+
+  ProcessSort _processSort = ProcessSort.cpu;
+  bool _processAscending = false;
   String _processFilter = '';
+
+  /// 点表头：同一列切换升降序，换列时重新从升序开始。
+  void _setProcessSort(ProcessSort sort) {
+    setState(() {
+      if (_processSort == sort) {
+        _processAscending = !_processAscending;
+      } else {
+        _processSort = sort;
+        _processAscending = true;
+      }
+    });
+    _refreshProcesses();
+  }
 
   @override
   void initState() {
@@ -149,9 +227,16 @@ class _MonitorPageState extends State<MonitorPage> {
 
   Future<void> _refreshProcesses() async {
     if (!mounted) return;
+    // 断线期间不要发：请求会堆在可续传通道里，重连后一次性跑几千次 ps。
+    if (!widget.session.connected) return;
     try {
+      // 服务端只按内存或 CPU 排序；按别的列排时多取一些（默认 300 太少，
+      // 排序后只看得到内存最大的那批），再在本地排。
+      final byCpuOrMem =
+          _processSort == ProcessSort.cpu || _processSort == ProcessSort.memory;
       final processes = await widget.session.client.processes(
-        sort: _processSort == 'cpulist' ? 'cpu' : 'mem',
+        sort: _processSort == ProcessSort.cpu ? 'cpu' : 'mem',
+        limit: byCpuOrMem ? 300 : 1000,
       );
       if (!mounted) return;
       setState(() => _processes = processes);
@@ -255,53 +340,78 @@ class _MonitorPageState extends State<MonitorPage> {
       );
     }
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // ---- 左栏 ----
-        SizedBox(
-          width: 200,
-          child: _SidePanel(
-            host: widget.session.host,
-            uptime: _uptime,
-            load: _load,
-            cpu: _cpuUsage,
-            cores: _cores,
-            memUsed: _memUsed,
-            memTotal: _memTotal,
-            swapUsed: _swapUsed,
-            swapTotal: _swapTotal,
-            processes: _processes,
-            degraded: [
-              for (final collector in _collectors)
-                if (!collector.available) collector,
-            ],
-            netBars: List.of(_netBars),
-            netInterface: _netInterface,
-            netDown: _netDown,
-            netUp: _netUp,
-            disks: _disks,
-            onProcessSort: (sort) {
-              setState(() => _processSort = sort);
-              _refreshProcesses();
-            },
+    // 监控页是普通 Text 组成的；包一层 SelectionArea 才能像网页一样
+    // 拖选 + Ctrl+C 复制（终端是自绘的，用它自己的选区逻辑）。
+    return SelectionArea(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // ---- 左栏 ----
+          SizedBox(
+            width: 200,
+            child: _SidePanel(
+              host: widget.session.host,
+              uptime: _uptime,
+              load: _load,
+              cpu: _cpuUsage,
+              cores: _cores,
+              memUsed: _memUsed,
+              memTotal: _memTotal,
+              swapUsed: _swapUsed,
+              swapTotal: _swapTotal,
+              processes: _processes,
+              degraded: [
+                for (final collector in _collectors)
+                  if (!collector.available) collector,
+              ],
+              netBars: List.of(_netBars),
+              netInterface: _netInterface,
+              netDown: _netDown,
+              netUp: _netUp,
+              disks: sortDisks(_disks, _diskSort, _diskAscending),
+              diskSort: _diskSort,
+              diskAscending: _diskAscending,
+              onDiskSort: _setDiskSort,
+            ),
           ),
-        ),
-        const VerticalDivider(width: 1),
-        // ---- 主区域：进程表 ----
-        Expanded(
-          child: _ProcessTable(
-            processes: _processes,
-            sort: _processSort,
-            filter: _processFilter,
-            onSortChanged: (sort) {
-              setState(() => _processSort = sort);
-              _refreshProcesses();
-            },
-            onFilterChanged: (value) => setState(() => _processFilter = value),
+          const VerticalDivider(width: 1),
+          // ---- 主区域：进程表（选中一行时，下方显示详情）----
+          Expanded(
+            child: Column(
+              children: [
+                Expanded(
+                  child: _ProcessTable(
+                    processes: _processes,
+                    sort: _processSort,
+                    ascending: _processAscending,
+                    columnWidths: _columnWidths,
+                    onColumnResized: _resizeColumn,
+                    filter: _processFilter,
+                    selectedPid: _selectedPid,
+                    onSelect: _selectProcess,
+                    onSortChanged: _setProcessSort,
+                    onFilterChanged: (value) =>
+                        setState(() => _processFilter = value),
+                  ),
+                ),
+                if (_selectedPid != null) ...[
+                  const Divider(height: 1),
+                  SizedBox(
+                    height: 240,
+                    child: ProcessDetailPanel(
+                      pid: _selectedPid!,
+                      detail: _detail,
+                      error: _detailError,
+                      loading: _detailLoading,
+                      onClose: () => setState(() => _selectedPid = null),
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -325,7 +435,9 @@ class _SidePanel extends StatelessWidget {
     required this.netDown,
     required this.netUp,
     required this.disks,
-    required this.onProcessSort,
+    required this.diskSort,
+    required this.diskAscending,
+    required this.onDiskSort,
   });
 
   final String host;
@@ -347,7 +459,9 @@ class _SidePanel extends StatelessWidget {
   final double netDown;
   final double netUp;
   final List<(String, double, String)> disks;
-  final void Function(String sort) onProcessSort;
+  final DiskSort diskSort;
+  final bool diskAscending;
+  final void Function(DiskSort sort) onDiskSort;
 
   @override
   Widget build(BuildContext context) {
@@ -360,14 +474,9 @@ class _SidePanel extends StatelessWidget {
           // IP 行
           Row(
             children: [
-              Text(
-                'IP',
-                style: TextStyle(fontSize: 10, color: scheme.outline),
-              ),
+              Text('IP', style: TextStyle(fontSize: 10, color: scheme.outline)),
               const SizedBox(width: 4),
-              Expanded(
-                child: Text(host, style: const TextStyle(fontSize: 11)),
-              ),
+              Expanded(child: Text(host, style: const TextStyle(fontSize: 11))),
             ],
           ),
           const SizedBox(height: 8),
@@ -428,28 +537,39 @@ class _SidePanel extends StatelessWidget {
           ),
           const SizedBox(height: 8),
 
-          // 进程摘要（按内存排序的前几行）
+          // 进程摘要（取占用最高的几行；不在这里排序，排序在主区域的进程表）
           _Panel(
             title: null,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                // 列表头：和下面每行的列宽一致，数字列右对齐。
                 Row(
                   children: [
-                    _SmallTab(
-                      label: 'CPU',
-                      selected: false,
-                      onTap: () => onProcessSort('cpulist'),
+                    SizedBox(
+                      width: 44,
+                      child: Text(
+                        '内存',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(fontSize: 10, color: scheme.outline),
+                      ),
                     ),
-                    const SizedBox(width: 4),
-                    _SmallTab(
-                      label: '内存',
-                      selected: true,
-                      onTap: () => onProcessSort('mem'),
+                    const SizedBox(width: 6),
+                    SizedBox(
+                      width: 28,
+                      child: Text(
+                        'CPU',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(fontSize: 10, color: scheme.outline),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '名称',
+                      style: TextStyle(fontSize: 10, color: scheme.outline),
                     ),
                   ],
                 ),
-                const SizedBox(height: 4),
                 for (final process in processes.take(6))
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 1),
@@ -463,7 +583,7 @@ class _SidePanel extends StatelessWidget {
                             textAlign: TextAlign.right,
                           ),
                         ),
-                        const SizedBox(width: 4),
+                        const SizedBox(width: 6),
                         SizedBox(
                           width: 28,
                           child: Text(
@@ -472,7 +592,7 @@ class _SidePanel extends StatelessWidget {
                             textAlign: TextAlign.right,
                           ),
                         ),
-                        const SizedBox(width: 4),
+                        const SizedBox(width: 6),
                         Expanded(
                           child: Text(
                             _processName(process.command),
@@ -492,21 +612,13 @@ class _SidePanel extends StatelessWidget {
           if (netBars.isNotEmpty) ...[
             Row(
               children: [
-                Icon(
-                  Icons.arrow_upward,
-                  size: 9,
-                  color: scheme.tertiary,
-                ),
+                Icon(Icons.arrow_upward, size: 9, color: scheme.tertiary),
                 Text(
                   formatRate(netUp),
                   style: TextStyle(fontSize: 9, color: scheme.tertiary),
                 ),
                 const SizedBox(width: 6),
-                Icon(
-                  Icons.arrow_downward,
-                  size: 9,
-                  color: scheme.secondary,
-                ),
+                Icon(Icons.arrow_downward, size: 9, color: scheme.secondary),
                 Text(
                   formatRate(netDown),
                   style: TextStyle(fontSize: 9, color: scheme.secondary),
@@ -556,17 +668,34 @@ class _SidePanel extends StatelessWidget {
                   Row(
                     children: [
                       Expanded(
-                        child: Text(
-                          '路径',
-                          style: TextStyle(
-                            fontSize: 9,
-                            color: scheme.outline,
+                        child: InkWell(
+                          onTap: () => onDiskSort(DiskSort.path),
+                          child: Text(
+                            diskSort == DiskSort.path
+                                ? '路径 ${diskAscending ? '▲' : '▼'}'
+                                : '路径',
+                            style: TextStyle(
+                              fontSize: 9,
+                              color: diskSort == DiskSort.path
+                                  ? scheme.primary
+                                  : scheme.outline,
+                            ),
                           ),
                         ),
                       ),
-                      Text(
-                        '可用/大小',
-                        style: TextStyle(fontSize: 9, color: scheme.outline),
+                      InkWell(
+                        onTap: () => onDiskSort(DiskSort.usage),
+                        child: Text(
+                          diskSort == DiskSort.usage
+                              ? '可用/大小 ${diskAscending ? '▲' : '▼'}'
+                              : '可用/大小',
+                          style: TextStyle(
+                            fontSize: 9,
+                            color: diskSort == DiskSort.usage
+                                ? scheme.primary
+                                : scheme.outline,
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -603,8 +732,7 @@ class _SidePanel extends StatelessWidget {
     );
   }
 
-  static Color _diskColor(double percent, ColorScheme scheme) =>
-      percent >= 85
+  static Color _diskColor(double percent, ColorScheme scheme) => percent >= 85
       ? scheme.error
       : percent >= 70
       ? const Color(0xFFE5C07B)
@@ -691,35 +819,116 @@ class _MeterRow extends StatelessWidget {
   }
 }
 
+/// 进程表里可以拖拽调整宽度的列（「名称|命令行」自适应剩余宽度）。
+enum ProcessColumn { pid, user, memory, cpu, path }
+
+/// 进程表可以按哪一列排序。
+enum ProcessSort { pid, user, memory, cpu, command, path }
+
+/// 按某一列排序；方向由 [ascending] 决定。同值时按 PID 排，顺序稳定。
+List<ProcessInfo> sortProcesses(
+  List<ProcessInfo> items,
+  ProcessSort sort,
+  bool ascending,
+) {
+  int compare(ProcessInfo a, ProcessInfo b) => switch (sort) {
+    ProcessSort.pid => a.pid.compareTo(b.pid),
+    ProcessSort.user => a.user.toLowerCase().compareTo(b.user.toLowerCase()),
+    ProcessSort.memory => a.memory.compareTo(b.memory),
+    ProcessSort.cpu => a.cpu.compareTo(b.cpu),
+    ProcessSort.command => a.command.toLowerCase().compareTo(
+      b.command.toLowerCase(),
+    ),
+    ProcessSort.path => a.executable.toLowerCase().compareTo(
+      b.executable.toLowerCase(),
+    ),
+  };
+  final sorted = [...items]
+    ..sort((a, b) {
+      final result = compare(a, b);
+      if (result != 0) return result;
+      return a.pid.compareTo(b.pid);
+    });
+  return ascending ? sorted : sorted.reversed.toList();
+}
+
+/// 磁盘表可以按哪一列排序。
+enum DiskSort { path, usage }
+
+/// 磁盘表排序；方向由 [ascending] 决定。同值时按路径。
+List<(String, double, String)> sortDisks(
+  List<(String, double, String)> disks,
+  DiskSort sort,
+  bool ascending,
+) {
+  final sorted = [...disks]
+    ..sort((a, b) {
+      final result = switch (sort) {
+        DiskSort.path => a.$1.compareTo(b.$1),
+        DiskSort.usage => a.$2.compareTo(b.$2),
+      };
+      return result != 0 ? result : a.$1.compareTo(b.$1);
+    });
+  return ascending ? sorted : sorted.reversed.toList();
+}
+
 /// 主区域的进程表。
 class _ProcessTable extends StatelessWidget {
   const _ProcessTable({
     required this.processes,
     required this.sort,
+    required this.ascending,
+    required this.columnWidths,
+    required this.onColumnResized,
     required this.filter,
     required this.onSortChanged,
     required this.onFilterChanged,
+    this.selectedPid,
+    this.onSelect,
   });
 
   final List<ProcessInfo> processes;
-  final String sort;
+  final ProcessSort sort;
+  final bool ascending;
+
+  /// 各列宽度；「名称|命令行」占剩余宽度，不在这里。
+  final Map<ProcessColumn, double> columnWidths;
+  final void Function(ProcessColumn column, double delta) onColumnResized;
   final String filter;
-  final void Function(String sort) onSortChanged;
+  final void Function(ProcessSort sort) onSortChanged;
   final void Function(String filter) onFilterChanged;
+
+  /// 当前选中的进程；高亮它的行。
+  final int? selectedPid;
+
+  /// 点一行：选中（或取消选中）这个进程。
+  final void Function(int pid)? onSelect;
+
+  double _widthOf(ProcessColumn column) => columnWidths[column] ?? 70;
+
+  /// 一行里的一格：固定宽度，右侧留 8px 间距（否则 CPU 会贴着命令行）。
+  Widget _rowCell(ProcessColumn column, Widget child) => SizedBox(
+    width: _widthOf(column),
+    child: Padding(padding: const EdgeInsets.only(right: 8), child: child),
+  );
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final visible = filter.isEmpty
-        ? processes
-        : [
-            for (final process in processes)
-              if (process.command.toLowerCase().contains(
-                    filter.toLowerCase(),
-                  ) ||
-                  process.user.toLowerCase().contains(filter.toLowerCase()))
-                process,
-          ];
+    final visible = sortProcesses(
+      filter.isEmpty
+          ? processes
+          : [
+              for (final process in processes)
+                if (process.command.toLowerCase().contains(
+                      filter.toLowerCase(),
+                    ) ||
+                    process.user.toLowerCase().contains(filter.toLowerCase()))
+                  process,
+            ],
+      sort,
+      ascending,
+    );
 
     return Column(
       children: [
@@ -759,27 +968,68 @@ class _ProcessTable extends StatelessWidget {
           color: scheme.surfaceContainerHigh,
           child: Row(
             children: [
-              _HeaderCell('PID', width: 70),
-              _HeaderCell('用户', width: 70),
-              _HeaderCell(
-                '内存',
-                width: 70,
-                align: TextAlign.right,
-                onTap: () => onSortChanged('mem'),
-                active: sort == 'mem' || sort == 'cpulist' && false,
+              _ResizableHeaderCell(
+                width: _widthOf(ProcessColumn.pid),
+                onResize: (delta) => onColumnResized(ProcessColumn.pid, delta),
+                child: _HeaderCell(
+                  'PID',
+                  onTap: () => onSortChanged(ProcessSort.pid),
+                  active: sort == ProcessSort.pid,
+                  ascending: ascending,
+                ),
               ),
-              _HeaderCell(
-                'CPU',
-                width: 50,
-                align: TextAlign.right,
-                onTap: () => onSortChanged('cpulist'),
-                active: sort == 'cpulist',
+              _ResizableHeaderCell(
+                width: _widthOf(ProcessColumn.user),
+                onResize: (delta) => onColumnResized(ProcessColumn.user, delta),
+                child: _HeaderCell(
+                  '用户',
+                  onTap: () => onSortChanged(ProcessSort.user),
+                  active: sort == ProcessSort.user,
+                  ascending: ascending,
+                ),
               ),
-              const Expanded(child: _HeaderCell('名称|命令行')),
-              SizedBox(
-                child: Text(
+              _ResizableHeaderCell(
+                width: _widthOf(ProcessColumn.memory),
+                onResize: (delta) =>
+                    onColumnResized(ProcessColumn.memory, delta),
+                child: _HeaderCell(
+                  '内存',
+                  align: TextAlign.right,
+                  onTap: () => onSortChanged(ProcessSort.memory),
+                  active: sort == ProcessSort.memory,
+                  ascending: ascending,
+                ),
+              ),
+              _ResizableHeaderCell(
+                width: _widthOf(ProcessColumn.cpu),
+                onResize: (delta) => onColumnResized(ProcessColumn.cpu, delta),
+                child: _HeaderCell(
+                  'CPU',
+                  align: TextAlign.right,
+                  onTap: () => onSortChanged(ProcessSort.cpu),
+                  active: sort == ProcessSort.cpu,
+                  ascending: ascending,
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: _HeaderCell(
+                    '名称|命令行',
+                    onTap: () => onSortChanged(ProcessSort.command),
+                    active: sort == ProcessSort.command,
+                    ascending: ascending,
+                  ),
+                ),
+              ),
+              _ResizableHeaderCell(
+                width: _widthOf(ProcessColumn.path),
+                onResize: (delta) => onColumnResized(ProcessColumn.path, delta),
+                child: _HeaderCell(
                   '位置',
-                  style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant),
+                  onTap: () => onSortChanged(ProcessSort.path),
+                  active: sort == ProcessSort.path,
+                  ascending: ascending,
                 ),
               ),
             ],
@@ -792,62 +1042,77 @@ class _ProcessTable extends StatelessWidget {
             itemCount: visible.length,
             itemBuilder: (context, index) {
               final process = visible[index];
-              return Container(
-                height: 20,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                color: index.isEven
-                    ? null
-                    : scheme.surfaceContainerLowest.withValues(alpha: 0.3),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 70,
-                      child: Text(
-                        '${process.pid}',
-                        style: const TextStyle(fontSize: 10),
-                      ),
-                    ),
-                    SizedBox(
-                      width: 70,
-                      child: Text(
-                        process.user,
-                        style: const TextStyle(fontSize: 10),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    SizedBox(
-                      width: 70,
-                      child: Text(
-                        formatBytes(process.memory.toDouble()),
-                        style: const TextStyle(fontSize: 10),
-                        textAlign: TextAlign.right,
-                      ),
-                    ),
-                    SizedBox(
-                      width: 50,
-                      child: Text(
-                        process.cpu.toStringAsFixed(1),
-                        style: TextStyle(
-                          fontSize: 10,
-                          color: process.cpu >= 50
-                              ? scheme.error
-                              : scheme.onSurface,
+              final selected = process.pid == selectedPid;
+              return InkWell(
+                onTap: onSelect == null ? null : () => onSelect!(process.pid),
+                child: Container(
+                  height: 20,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  color: selected
+                      ? scheme.primaryContainer
+                      : index.isEven
+                      ? null
+                      : scheme.surfaceContainerLowest.withValues(alpha: 0.3),
+                  child: Row(
+                    children: [
+                      _rowCell(
+                        ProcessColumn.pid,
+                        Text(
+                          '${process.pid}',
+                          style: const TextStyle(fontSize: 10),
                         ),
-                        textAlign: TextAlign.right,
                       ),
-                    ),
-                    Expanded(
-                      child: _CommandCell(process.command),
-                    ),
-                    SizedBox(
-                      width: 180,
-                      child: Text(
-                        process.executable,
-                        style: TextStyle(fontSize: 10, color: scheme.outline),
-                        overflow: TextOverflow.ellipsis,
+                      _rowCell(
+                        ProcessColumn.user,
+                        Text(
+                          process.user,
+                          style: const TextStyle(fontSize: 10),
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
-                    ),
-                  ],
+                      _rowCell(
+                        ProcessColumn.memory,
+                        Text(
+                          formatBytes(process.memory.toDouble()),
+                          style: const TextStyle(fontSize: 10),
+                          textAlign: TextAlign.right,
+                        ),
+                      ),
+                      _rowCell(
+                        ProcessColumn.cpu,
+                        Text(
+                          process.cpu.toStringAsFixed(1),
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: process.cpu >= 50
+                                ? scheme.error
+                                : scheme.onSurface,
+                          ),
+                          textAlign: TextAlign.right,
+                        ),
+                      ),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: _CommandCell(process.command),
+                        ),
+                      ),
+                      SizedBox(
+                        width: _widthOf(ProcessColumn.path),
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: Text(
+                            process.executable,
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: scheme.outline,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               );
             },
@@ -890,34 +1155,33 @@ class _CommandCell extends StatelessWidget {
 class _HeaderCell extends StatelessWidget {
   const _HeaderCell(
     this.label, {
-    this.width,
     this.align = TextAlign.left,
     this.onTap,
     this.active = false,
+    this.ascending = true,
   });
 
   final String label;
-  final double? width;
   final TextAlign align;
   final VoidCallback? onTap;
   final bool active;
+
+  /// 当前列的排序方向，显示成 ▲/▼。
+  final bool ascending;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final content = Text(
-      active ? '$label ▾' : label,
+      active ? '$label ${ascending ? '▲' : '▼'}' : label,
       style: TextStyle(
         fontSize: 10,
         color: active ? scheme.primary : scheme.onSurfaceVariant,
       ),
       textAlign: align,
     );
-    final sized = width == null
-        ? content
-        : SizedBox(width: width, child: content);
-    if (onTap == null) return sized;
-    return InkWell(onTap: onTap, child: sized);
+    if (onTap == null) return content;
+    return InkWell(onTap: onTap, child: content);
   }
 }
 
@@ -948,40 +1212,6 @@ class _Panel extends StatelessWidget {
           ],
           child,
         ],
-      ),
-    );
-  }
-}
-
-class _SmallTab extends StatelessWidget {
-  const _SmallTab({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return InkWell(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        decoration: BoxDecoration(
-          color: selected ? scheme.primary : scheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(2),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 9,
-            color: selected ? scheme.onPrimary : scheme.onSurfaceVariant,
-          ),
-        ),
       ),
     );
   }
@@ -1038,8 +1268,18 @@ class _BarChartPainter extends CustomPainter {
 bool isDisplayableInterface(String name) {
   if (name.isEmpty || name == 'lo') return false;
   const virtualPrefixes = [
-    'veth', 'docker', 'br-', 'virbr', 'vnet', 'tun', 'tap', 'wg',
-    'cni', 'flannel', 'cali', 'kube',
+    'veth',
+    'docker',
+    'br-',
+    'virbr',
+    'vnet',
+    'tun',
+    'tap',
+    'wg',
+    'cni',
+    'flannel',
+    'cali',
+    'kube',
   ];
   for (final prefix in virtualPrefixes) {
     if (name.startsWith(prefix)) return false;
@@ -1090,4 +1330,46 @@ String formatUptime(int seconds) {
   if (days > 0) return '$days 天 $hours 小时';
   if (hours > 0) return '$hours 小时 $minutes 分';
   return '$minutes 分';
+}
+
+/// 表头里的一格：可以拖右侧边缘调整列宽。
+class _ResizableHeaderCell extends StatelessWidget {
+  const _ResizableHeaderCell({
+    required this.width,
+    required this.onResize,
+    required this.child,
+  });
+
+  final double width;
+
+  /// 拖动时的水平位移（像素）。
+  final ValueChanged<double> onResize;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: width,
+      // 文字区与数据行同宽（W-8）；最后 8px 是拖拽线，正好落在行尾的留白上。
+      child: Row(
+        children: [
+          Expanded(child: child),
+          MouseRegion(
+            cursor: SystemMouseCursors.resizeColumn,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onHorizontalDragUpdate: (details) => onResize(details.delta.dx),
+              child: SizedBox(
+                width: 8,
+                child: Center(
+                  child: Container(width: 1, color: scheme.outlineVariant),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }

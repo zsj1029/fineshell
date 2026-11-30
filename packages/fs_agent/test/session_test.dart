@@ -20,6 +20,15 @@ import 'package:test/test.dart';
 }
 
 void main() {
+  group('session.end', () {
+    test('答复之后关闭 RPC（守护进程据此立刻退出）', () async {
+      final pair = _pair();
+      final result = await pair.peer.request(Methods.sessionEnd);
+      expect(result, isA<Map>());
+      await pair.peer.done.timeout(const Duration(seconds: 1));
+    });
+  });
+
   group('hello', () {
     test('回版本、能力与主机信息', () async {
       final pair = _pair();
@@ -64,11 +73,7 @@ void main() {
       await expectLater(
         pair.peer.request(Methods.exec, <String, Object?>{}),
         throwsA(
-          isA<RpcError>().having(
-            (e) => e.code,
-            'code',
-            RpcError.invalidParams,
-          ),
+          isA<RpcError>().having((e) => e.code, 'code', RpcError.invalidParams),
         ),
       );
     });
@@ -81,7 +86,11 @@ void main() {
           'cwd': '/definitely/not/a/directory/anywhere',
         }),
         throwsA(
-          isA<RpcError>().having((e) => (e.data ?? const {})['type'], 'type', 'DirectoryNotFound'),
+          isA<RpcError>().having(
+            (e) => (e.data ?? const {})['type'],
+            'type',
+            'DirectoryNotFound',
+          ),
         ),
       );
     });
@@ -104,7 +113,11 @@ void main() {
       await expectLater(
         pair.peer.request(Methods.ptyWrite, {'id': 999, 'data': ''}),
         throwsA(
-          isA<RpcError>().having((e) => e.data?['type'], 'type', 'TerminalNotFound'),
+          isA<RpcError>().having(
+            (e) => e.data?['type'],
+            'type',
+            'TerminalNotFound',
+          ),
         ),
       );
     });
@@ -120,11 +133,7 @@ void main() {
           'data': '!!!not base64!!!',
         }),
         throwsA(
-          isA<RpcError>().having(
-            (e) => e.code,
-            'code',
-            RpcError.invalidParams,
-          ),
+          isA<RpcError>().having((e) => e.code, 'code', RpcError.invalidParams),
         ),
       );
       await pair.session.shutdown();
@@ -135,11 +144,7 @@ void main() {
       await expectLater(
         pair.peer.request(Methods.exec, 'not an object'),
         throwsA(
-          isA<RpcError>().having(
-            (e) => e.code,
-            'code',
-            RpcError.invalidParams,
-          ),
+          isA<RpcError>().having((e) => e.code, 'code', RpcError.invalidParams),
         ),
       );
     });
@@ -149,7 +154,11 @@ void main() {
       await expectLater(
         pair.peer.request('totally.unknown'),
         throwsA(
-          isA<RpcError>().having((e) => e.code, 'code', RpcError.methodNotFound),
+          isA<RpcError>().having(
+            (e) => e.code,
+            'code',
+            RpcError.methodNotFound,
+          ),
         ),
       );
       // 连接还能用。

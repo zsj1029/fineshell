@@ -3,9 +3,8 @@
 /// 用流而不是「客户端每隔一秒问一次」：
 ///
 /// - 请求-答复的往返开销（尤其经 ssh）会让高频率采样变得昂贵；
-/// - 指标丢一轮不致命，天然适合单向推送；
-/// - 客户端断线时通道会把消息排队，重连后补上——不过指标不需要这么
-///   较真，所以采样间隔里会跳过积压。
+/// - 指标丢一轮不致命；客户端断线期间直接不采（见 [isLinked]），
+///   重连后从新样本开始，不补历史。
 library;
 
 import 'dart:async';
@@ -16,10 +15,24 @@ import 'package:fs_protocol/fs_protocol.dart';
 import 'collectors.dart';
 
 class MetricsService {
-  MetricsService({required this.peer, required this.streams, this.registry});
+  MetricsService({
+    required this.peer,
+    required this.streams,
+    this.registry,
+    this.isLinked,
+  });
 
   final RpcPeer peer;
   final Streams streams;
+
+  /// 传输通不通；不通时本轮不采。
+  ///
+  /// 指标是持续推送的：断线期间照采，样本会全堆进通道的未确认队列，重连
+  /// 后还要整段重放。指标不需要补历史，断线时跳过最省事——顺带也省掉了
+  /// 每秒 fork 一个 `df` 的采集开销。
+  final bool Function()? isLinked;
+
+  bool get linked => isLinked?.call() ?? true;
 
   /// 默认用全部内置采集器。
   final CollectorRegistry? registry;
@@ -38,7 +51,8 @@ class MetricsService {
             'name': collector.name,
             'intervalMs': collector.interval.inMilliseconds,
             'needs': collector.needs.name,
-            'available': availability[collector.name]?.toJson() ?? const {'ok': true},
+            'available':
+                availability[collector.name]?.toJson() ?? const {'ok': true},
           },
       ],
     };
@@ -46,7 +60,9 @@ class MetricsService {
 
   /// 订阅：按 [intervalMs] 持续把结果推进流里。
   Future<Object?> subscribe(Object? params, RpcCall call) async {
-    final map = params is Map ? params.cast<String, Object?>() : const <String, Object?>{};
+    final map = params is Map
+        ? params.cast<String, Object?>()
+        : const <String, Object?>{};
     final names = (map['names'] as List?)?.whereType<String>().toSet();
     final rollup = map['rollup'] as bool? ?? false;
     final intervalMs = (map['intervalMs'] as num?)?.toInt();
@@ -91,9 +107,10 @@ class MetricsService {
 
     final stream = streams.open('metrics');
     final period = Duration(
-      milliseconds: (intervalMs ??
-              selected.map((c) => c.interval.inMilliseconds).reduce(_min))
-          .clamp(200, 60000),
+      milliseconds:
+          (intervalMs ??
+                  selected.map((c) => c.interval.inMilliseconds).reduce(_min))
+              .clamp(200, 60000),
     );
 
     // [rollup] 为真时只采一次（列表页看当前值），否则持续推。
@@ -109,6 +126,8 @@ class MetricsService {
     Future<void> tick() async {
       // 上一轮还没跑完就跳过：慢采集器不该把队列越堆越长。
       if (running) return;
+      // 断线期间不采：产出的样本只会堆在未确认队列里，重连后也没人要。
+      if (!linked) return;
       running = true;
       try {
         final sample = await _collect(selected);

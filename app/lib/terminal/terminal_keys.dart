@@ -62,11 +62,7 @@ class TerminalKeyEvent {
           pressed.contains(LogicalKeyboardKey.metaRight),
       // `keyCode` 按 DOM 的形状算：功能键按名字查表，字母按 key 推，
       // 其余按 US 布局的物理位置查。
-      keyCode: domKeyCodeOf(
-        code: code,
-        key: key,
-        logicalKey: event.logicalKey,
-      ),
+      keyCode: domKeyCodeOf(code: code, key: key, logicalKey: event.logicalKey),
       key: key,
       code: code,
       type: event is KeyUpEvent ? 'keyup' : 'keydown',
@@ -110,10 +106,7 @@ class TerminalKeyEvent {
 ///
 /// [applicationCursorKeys] 来自内核的 `applicationCursorKeysMode`——
 /// vim / less 会切到它，方向键的编码从 `ESC [ A` 变成 `ESC O A`。
-String? translateKey(
-  KeyEvent event, {
-  bool applicationCursorKeys = false,
-}) {
+String? translateKey(KeyEvent event, {bool applicationCursorKeys = false}) {
   final terminalEvent = TerminalKeyEvent.from(event);
 
   // **普通字符先处理**：xterm 的编码器只管控制键，它对「打印字符」的

@@ -16,11 +16,21 @@ dart run tool/build_agent.dart        # → <仓库根>/build/fs-agent[.exe]
 ## 运行
 
 ```sh
-fs-agent                 # 在 stdin/stdout 上服务
+fs-agent                 # 在 stdin/stdout 上服务（一次性会话）
+fs-agent --session <id>  # 接上/拉起可续传的会话（守护进程 + unix socket）
+fs-agent --session <id> --resume
+                         # 重连：没有会话就回 FS-GONE，不新起
+fs-agent --daemon <id>   # 常驻会话本体（由 --session 自动拉起）
 fs-agent --self-test     # 在本机验证伪终端实现，不需要 Dart SDK
 fs-agent --version
 fs-agent --help
 ```
+
+`--grace <秒>` 是断线后保留多久（默认 10800 = 3 小时）。
+
+**一般不需要手动安装。** 客户端首次连接会把对应平台的二进制上传到
+`~/.finalshell/agent/<version>/fs-agent`，之后按版本目录直接执行；应用正常
+关闭时发 `session.end`，守护进程立刻退出。
 
 把它的 stdin/stdout 接到客户端即可。真机上由 `ssh` 包一层：
 
@@ -45,6 +55,7 @@ ssh -T -e none -o BatchMode=yes -o ServerAliveInterval=15 host -- fs-agent
 | `pty.write` | 往终端送字节（base64） |
 | `pty.resize` | 改窗口大小 |
 | `pty.kill` | 发信号（默认挂断） |
+| `session.end` | 客户端主动结束会话；答复后守护进程退出，不等宽限期 |
 
 终端输出走二进制帧（单向，由 agent 开流），输入走 `pty.write` 请求。
 

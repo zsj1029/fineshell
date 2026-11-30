@@ -16,19 +16,26 @@
 library;
 
 import 'package:bao_xterm/headless/public/terminal.dart';
+
 import 'dart:math' as math;
 
 import 'package:bao_xterm/typings/xterm.dart' as api;
+
 import 'dart:async';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 
+import '../ui/codicons.dart';
+import '../ui/ide_menu.dart';
+import '../ui/theme_colors.dart';
 import 'terminal_controller.dart';
+import 'terminal_minimap.dart';
 import 'terminal_ime.dart';
 import 'terminal_keys.dart';
 import 'terminal_paint_cache.dart';
 import 'terminal_selection.dart';
+
 import 'package:flutter/widgets.dart';
 
 /// 终端配色。值与常见终端主题一致，可按需替换。
@@ -63,10 +70,22 @@ class TerminalPalette {
     cursor: const Color(0xFFCCCCCC),
     selection: const Color(0x55264F78),
     base16: const [
-      Color(0xFF000000), Color(0xFFCD3131), Color(0xFF0DBC79), Color(0xFFE5E510),
-      Color(0xFF2472C8), Color(0xFFBC3FBC), Color(0xFF11A8CD), Color(0xFFE5E5E5),
-      Color(0xFF666666), Color(0xFFF14C4C), Color(0xFF23D18B), Color(0xFFF5F543),
-      Color(0xFF3B8EEA), Color(0xFFD670D6), Color(0xFF29B8DB), Color(0xFFFFFFFF),
+      Color(0xFF000000),
+      Color(0xFFCD3131),
+      Color(0xFF0DBC79),
+      Color(0xFFE5E510),
+      Color(0xFF2472C8),
+      Color(0xFFBC3FBC),
+      Color(0xFF11A8CD),
+      Color(0xFFE5E5E5),
+      Color(0xFF666666),
+      Color(0xFFF14C4C),
+      Color(0xFF23D18B),
+      Color(0xFFF5F543),
+      Color(0xFF3B8EEA),
+      Color(0xFFD670D6),
+      Color(0xFF29B8DB),
+      Color(0xFFFFFFFF),
     ],
   );
 
@@ -355,7 +374,7 @@ class TerminalScreenState extends State<TerminalScreen> {
 
   /// 中文输入法：组字中的内容显示在光标处。
   late final TerminalIme _ime = TerminalIme(
-    onText: (text) => widget.onData(text),
+    onText: (text) => _send(text),
     onComposition: (text) {
       if (!mounted) return;
       setState(() => _composing = text);
@@ -374,17 +393,28 @@ class TerminalScreenState extends State<TerminalScreen> {
     _focus = widget.focusNode ?? FocusNode();
     _ownsFocus = widget.focusNode == null;
     _focus.addListener(_onFocusChanged);
+    // 选区/滚动变化要重画。TerminalController 会 notifyListeners()，之前
+    // 没人听：拖选时没有高亮，看起来像“选不中”。
+    _controller.addListener(_onControllerChanged);
     _metrics = TerminalMetrics.measure(fontSize: widget.fontSize);
-    _painter = TerminalLinePainter(palette: _palette, fontSize: widget.fontSize);
+    _painter = TerminalLinePainter(
+      palette: _palette,
+      fontSize: widget.fontSize,
+    );
     // IEvent 是「调用即订阅」的函数，返回一个 IDisposable。
     _renderSubscription = widget.terminal.onRender((_) => _onRender());
     _scheduleBlink();
+  }
+
+  void _onControllerChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
     _renderSubscription?.dispose();
     _focus.removeListener(_onFocusChanged);
+    _controller.removeListener(_onControllerChanged);
     _controller.dispose();
     _ime.dispose();
     _paintCache.dispose();
@@ -447,8 +477,14 @@ class TerminalScreenState extends State<TerminalScreen> {
       constraints.maxWidth - padding.horizontal,
       constraints.maxHeight - padding.vertical,
     );
-    final columns = (available.width / _metrics.cellWidth).floor().clamp(1, 1000);
-    final rows = (available.height / _metrics.cellHeight).floor().clamp(1, 1000);
+    final columns = (available.width / _metrics.cellWidth).floor().clamp(
+      1,
+      1000,
+    );
+    final rows = (available.height / _metrics.cellHeight).floor().clamp(
+      1,
+      1000,
+    );
     if (columns == _lastColumns && rows == _lastRows) return;
     _lastColumns = columns;
     _lastRows = rows;
@@ -473,8 +509,7 @@ class TerminalScreenState extends State<TerminalScreen> {
     if (keyboard.isControlPressed || keyboard.isMetaPressed) {
       if (keyboard.isShiftPressed) {
         final key = event.logicalKey;
-        if (key == LogicalKeyboardKey.keyC ||
-            key == LogicalKeyboardKey.keyV) {
+        if (key == LogicalKeyboardKey.keyC || key == LogicalKeyboardKey.keyV) {
           return KeyEventResult.ignored;
         }
       }
@@ -485,20 +520,65 @@ class TerminalScreenState extends State<TerminalScreen> {
       applicationCursorKeys: isApplicationCursorKeys(widget.terminal),
     );
     if (data == null) return KeyEventResult.ignored;
-    widget.onData(data);
+    _send(data);
     return KeyEventResult.handled;
   }
 
+  /// 用户提交过命令的行：缓冲区绝对行 → 当时的行文字。
+  ///
+  /// 只存行号不够：输出很多以后回滚被裁剪、或长行重新折行，行号会漂，
+  /// 黄条和预览就指错地方。留着文字可以在绘制时按内容找回真实行。
+  final Map<int, String> _commandLines = {};
+
+  /// 发数据给终端；换行（回车）时记下所在行。
+  void _send(String data) {
+    if (data.contains('\r')) _noteCommandLine();
+    widget.onData(data);
+  }
+
+  /// 外部（命令输入栏）提交命令时调用，在缩略图上标一行。
+  ///
+  /// [command] 是即将发送的命令：这一刻它还没回显到终端里，行上只有
+  /// 提示符。只记提示符的话，按文字找回时会匹配到更早的提示符，预览
+  /// 就看不到这条命令。把命令拼进去，等它回显后就能对上。
+  void noteCommandLine([String? command]) => _noteCommandLine(append: command);
+
+  void _noteCommandLine({String? append}) {
+    final buffer = widget.terminal.buffer.active;
+    if (buffer.type.contains('alternate')) return;
+    // 光标的 baseY + cursorY 是**屏幕行**；命令太长换行时，一个逻辑行占
+    // 多个屏幕行，标记会落到下面几行去。往回走到这条逻辑行的第一行。
+    var line = buffer.viewportY + buffer.cursorY;
+    var guard = 0;
+    while (line > 0 &&
+        guard < 200 &&
+        (buffer.getLine(line)?.isWrapped ?? false)) {
+      line--;
+      guard++;
+    }
+    var text = buffer.getLine(line)?.translateToString(true) ?? '';
+    if (append != null && append.trim().isNotEmpty) {
+      text = '$text ${append.trim()}'.trim();
+    }
+    if (text.isEmpty) return;
+    // 只留末尾一段：匹配用 endsWith，太长没意义。
+    if (text.length > 160) text = text.substring(text.length - 160);
+    if (_commandLines[line] == text) return;
+    _commandLines[line] = text;
+    if (mounted) setState(() {});
+  }
 
   /// 滚动条占的宽度。
-  static const double _scrollbarWidth = 10;
+  static const double _scrollbarWidth = 20;
 
   /// 屏幕坐标 → 缓冲区绝对行与列。
   ///
   /// 按缓冲区绝对行记选区的起点，否则往上滚之后选区会跟着漂。
   TerminalSelection? _selectionAt(Offset position) {
-    final column = (position.dx / _metrics.cellWidth).floor();
-    final row = (position.dy / _metrics.cellHeight).floor();
+    // GestureDetector 包着带 padding 的容器，选区坐标要把 padding 减掉，
+    // 否则高亮和实际选中的格子会整体偏几个像素。
+    final column = ((position.dx - padding.left) / _metrics.cellWidth).floor();
+    final row = ((position.dy - padding.top) / _metrics.cellHeight).floor();
     if (column < 0 || row < 0) return null;
     final buffer = widget.terminal.buffer.active;
     final absolute = buffer.viewportY + row;
@@ -507,6 +587,44 @@ class TerminalScreenState extends State<TerminalScreen> {
       startColumn: column,
       endRow: absolute,
       endColumn: column,
+    );
+  }
+
+  /// 右键菜单：复制 / 粘贴 / 全选 / 取消选择。
+  Future<void> _showContextMenu(Offset globalPosition) async {
+    _focus.requestFocus();
+    final hasSelection =
+        _controller.selection != null && _controller.selectedText().isNotEmpty;
+    await showIdeMenu(
+      context,
+      position: globalPosition,
+      entries: [
+        IdeMenuAction(
+          '复制',
+          icon: Codicons.copy,
+          keybinding: 'Ctrl+Shift+C',
+          enabled: hasSelection,
+          onSelected: () => unawaited(_controller.copySelection()),
+        ),
+        IdeMenuAction(
+          '粘贴',
+          icon: Codicons.clippy,
+          keybinding: 'Ctrl+Shift+V',
+          onSelected: () => unawaited(_controller.paste(_send)),
+        ),
+        const IdeMenuSeparator(),
+        IdeMenuAction(
+          '全选',
+          icon: Codicons.checkAll,
+          onSelected: _controller.selectAll,
+        ),
+        if (hasSelection)
+          IdeMenuAction(
+            '取消选择',
+            icon: Codicons.close,
+            onSelected: _controller.clearSelection,
+          ),
+      ],
     );
   }
 
@@ -547,7 +665,7 @@ class TerminalScreenState extends State<TerminalScreen> {
                 ),
                 _PasteIntent: CallbackAction<_PasteIntent>(
                   onInvoke: (_) {
-                    unawaited(_controller.paste(widget.onData));
+                    unawaited(_controller.paste(_send));
                     return null;
                   },
                 ),
@@ -564,6 +682,8 @@ class TerminalScreenState extends State<TerminalScreen> {
                     _focus.requestFocus();
                     _controller.clearSelection();
                   },
+                  onSecondaryTapDown: (details) =>
+                      unawaited(_showContextMenu(details.globalPosition)),
                   onPanStart: (details) {
                     if (!_focus.hasFocus) _focus.requestFocus();
                     final selection = _selectionAt(details.localPosition);
@@ -585,7 +705,8 @@ class TerminalScreenState extends State<TerminalScreen> {
                   onPanEnd: (_) {
                     _dragging = null;
                     final selection = _controller.selection;
-                    final empty = selection == null ||
+                    final empty =
+                        selection == null ||
                         (selection.startRow == selection.endRow &&
                             selection.startColumn == selection.endColumn);
                     if (empty) {
@@ -598,16 +719,10 @@ class TerminalScreenState extends State<TerminalScreen> {
                   child: Container(
                     color: _palette.background,
                     padding: padding,
-                    child: Row(
+                    child: Stack(
                       children: [
-                        Expanded(
+                        Positioned.fill(
                           child: CustomPaint(
-                            size: Size(
-                              constraints.maxWidth -
-                                  padding.horizontal -
-                                  _scrollbarWidth,
-                              constraints.maxHeight - padding.vertical,
-                            ),
                             painter: _ScreenPainter(
                               terminal: widget.terminal,
                               painter: _painter,
@@ -615,14 +730,29 @@ class TerminalScreenState extends State<TerminalScreen> {
                               cursorVisible: _cursorVisible && _focus.hasFocus,
                               palette: _palette,
                               cache: _paintCache,
+                              commandLines: _commandLines,
                               selection: _controller.selection,
                               composing: _composing,
                             ),
                           ),
                         ),
-                        SizedBox(
+                        // 滚动条浮在正文右侧，不占正文宽度。
+                        Positioned(
+                          top: 0,
+                          bottom: 0,
+                          right: 0,
                           width: _scrollbarWidth,
-                          child: TerminalScrollbar(
+                          child: TerminalMinimap(
+                            controller: _controller,
+                            terminal: widget.terminal,
+                            commandLines: _commandLines,
+                            background: _palette.background,
+                          ),
+                        ),
+                        Positioned(
+                          right: _scrollbarWidth + 6,
+                          bottom: 8,
+                          child: _JumpToBottom(
                             controller: _controller,
                             terminal: widget.terminal,
                           ),
@@ -658,6 +788,7 @@ class _ScreenPainter extends CustomPainter {
     required this.cursorVisible,
     required this.palette,
     required this.cache,
+    this.commandLines = const {},
     this.selection,
     this.composing,
   });
@@ -669,6 +800,9 @@ class _ScreenPainter extends CustomPainter {
 
   /// 当前选区；画在文字下面。
   final TerminalSelection? selection;
+
+  /// 用户输入过的命令行（缓冲区绝对行），画一层淡底色。
+  final Map<int, String> commandLines;
 
   /// 输入法正在组字的内容（拼音、候选前），画在光标位置。
   final String? composing;
@@ -696,9 +830,11 @@ class _ScreenPainter extends CustomPainter {
           ? selection.endColumn
           : selection.startColumn;
       final paint = Paint()..color = palette.selection;
-      for (var row = math.max(0, startRow);
-          row <= math.min(rows - 1, endRow);
-          row++) {
+      for (
+        var row = math.max(0, startRow);
+        row <= math.min(rows - 1, endRow);
+        row++
+      ) {
         final from = row == startRow ? firstColumn : 0;
         final to = row == endRow ? lastColumn : columns;
         if (to <= from) continue;
@@ -711,6 +847,23 @@ class _ScreenPainter extends CustomPainter {
           ),
           paint,
         );
+      }
+    }
+
+    // 命令行行底色：用户输入过的行加一层淡暖色和左侧竖条，终端里一眼能找到
+    // （缩略图与预览里用同一种暖黄色）。
+    if (commandLines.isNotEmpty) {
+      const accent = Color(0xFFE5C07B);
+      final tint = Paint()..color = accent.withValues(alpha: 0.07);
+      final bar = Paint()..color = accent.withValues(alpha: 0.55);
+      for (var row = 0; row < rows; row++) {
+        if (!commandLines.containsKey(top + row)) continue;
+        final y = row * metrics.cellHeight;
+        canvas.drawRect(
+          Rect.fromLTWH(0, y, size.width, metrics.cellHeight),
+          tint,
+        );
+        canvas.drawRect(Rect.fromLTWH(0, y, 2, metrics.cellHeight), bar);
       }
     }
 
@@ -777,4 +930,44 @@ class _ScreenPainter extends CustomPainter {
       oldDelegate.selection != selection ||
       oldDelegate.composing != composing ||
       !identical(oldDelegate.cache, cache);
+}
+
+/// 往上翻看历史时显示的「回到底部」按钮（向下箭头）。
+class _JumpToBottom extends StatelessWidget {
+  const _JumpToBottom({required this.controller, required this.terminal});
+
+  final TerminalController controller;
+  final Terminal terminal;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final buffer = terminal.buffer.active;
+        if (buffer.type.contains('alternate')) return const SizedBox.shrink();
+        if (buffer.viewportY >= buffer.baseY) return const SizedBox.shrink();
+        return MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: controller.scrollToBottom,
+            child: Container(
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                color: themeColors['editorWidget.background'],
+                border: Border.all(color: themeColors['widget.border']),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Codicons.arrowDown,
+                size: 14,
+                color: themeColors['foreground'],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 }

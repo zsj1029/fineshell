@@ -2,6 +2,8 @@
 //
 //   fs-agent                       在 stdin/stdout 上服务（一次性会话）
 //   fs-agent --session <id>        接到一个可续传的会话（断线重连）
+//   fs-agent --session <id> --resume
+//                                  重连：没有会话就回 FS-GONE，不新起
 //   fs-agent --daemon <id>         常驻会话本体（自动由 --session 拉起）
 //   fs-agent --self-test           在本机验证伪终端实现
 //   fs-agent --version / --help
@@ -20,6 +22,8 @@ const _usage = '''
 
   (无参数)                 在 stdin/stdout 上服务客户端
   --session <id>           接上一个可续传的会话（断线后重连接回）
+  --resume                 重连时用：没有可接回的会话就回 FS-GONE 并退出，
+                           而不是新起一个（客户端据此判断会话已结束）
   --daemon <id>            常驻会话本体（由 --session 自动拉起，不手动用）
   --version                打印版本后退出
   --self-test              在本机验证伪终端实现（起真实进程）
@@ -31,7 +35,7 @@ const _usage = '''
   --run <目录>             运行目录（放 socket 与日志，默认 ~/.finalshell/run）
 ''';
 
-const _version = '0.1.0';
+const _version = '0.3.9';
 
 void _log(String line) {
   try {
@@ -116,9 +120,10 @@ Future<void> _serveOnce() async {
 
 /// 会话模式：把 stdin/stdout 接到远端会话的 socket 上。
 Future<void> _runSession(Session session, List<String> args) async {
-  final resume = await _hasDaemon(session);
   final code = await session.runBridge(
-    resume: resume,
+    // 重连时才带 --resume：没有会话就如实告诉客户端，不能悄悄新起一个
+    // 同 id 的会话——客户端通道的计数还对不上，只会判 mismatch。
+    resume: args.contains('--resume'),
     daemon: () => session.startDaemon(_sessionPassThrough(args)),
   );
   await _flush();
@@ -126,35 +131,74 @@ Future<void> _runSession(Session session, List<String> args) async {
 }
 
 /// 守护进程：真正持有会话的那个进程。
+///
+/// detached 之后 stderr 已经没人接了，所以日志同时写一份到
+/// `~/.finalshell/run/<id>.log`——桥在启动失败时提示的就是这个文件。
+/// 超过 256 KiB 直接重来，避免一个长期会话把磁盘写满。
 Future<void> _runDaemon(Session session, List<String> args) async {
-  _log('daemon ${session.id} starting');
+  IOSink? log;
+  try {
+    final file = File(session.logPath);
+    await file.parent.create(recursive: true);
+    if (await file.exists() && await file.length() > 256 * 1024) {
+      await file.delete();
+    }
+    log = file.openWrite(mode: FileMode.append);
+  } on Object {
+    log = null;
+  }
+  void say(String message) {
+    _log(message);
+    final sink = log;
+    if (sink == null) return;
+    try {
+      sink.writeln('${DateTime.now().toIso8601String()} $message');
+      // 守护进程可能随时被杀：每行都推出去，别让日志停在缓冲区里。
+      unawaited(sink.flush());
+    } on Object {
+      // 日志写不了不影响会话。
+    }
+  }
+
+  say('daemon ${session.id} starting');
   final endedNormally = await session.runDaemon(
-    log: _log,
-    serve: (lines, send) {
+    log: say,
+    serve: (lines, send, linked) {
       // 用 runDaemon 建好的那条通道：它才是接在 socket 上的。
       // 早先这里又 new 了一个 ResumableChannel，消息进了死队列，
       // 握手永远不完成——守护进程起来了、socket 也在，就是没反应。
       final peer = RpcPeer(lines, send);
-      final agent = AgentSession(peer: peer, agentVersion: _version);
+      final agent = AgentSession(
+        peer: peer,
+        agentVersion: _version,
+        isLinked: linked,
+      );
       unawaited(peer.done.then((_) => agent.shutdown()));
       return peer;
     },
   );
-  _log('daemon ${session.id} ended (${endedNormally ? 'normal' : 'abnormal'})');
+  say('daemon ${session.id} ended (${endedNormally ? 'normal' : 'abnormal'})');
+  try {
+    await log?.flush();
+    await log?.close();
+  } on Object {
+    // 已经没了。
+  }
   await _flush();
   exit(0);
 }
 
-Future<bool> _hasDaemon(Session session) async {
-  // 有没有现成的 socket 由 runBridge 自己判断；这里只问「这是第一次吗」。
-  return false;
-}
-
-/// 传给守护进程的参数：去掉 `--session`，其余（--run、--grace 等）保留。
+/// 传给守护进程的参数：去掉桥自己消费的 `--session` / `--resume`，以及
+/// `startDaemon` 会重新加上的 `--run` / `--grace` / `--heartbeat`。
+///
+/// 后面的三项如果原样透传，守护进程的命令行会出现两个 `--grace`
+/// （客户端传一次、startDaemon 又加一次）——无害但容易误导排障。
 List<String> _sessionPassThrough(List<String> args) {
+  const owned = {'--session', '--run', '--grace', '--heartbeat'};
   final result = <String>[];
   for (var i = 0; i < args.length; i++) {
-    if (args[i] == '--session') {
+    if (args[i] == '--resume') continue;
+    if (owned.contains(args[i])) {
       i++; // 跳过它的值
       continue;
     }

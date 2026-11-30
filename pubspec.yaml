@@ -1,4 +1,4 @@
-name: finalshell_workspace
+name: fineshell_workspace
 publish_to: none
 environment:
   sdk: ^3.14.0

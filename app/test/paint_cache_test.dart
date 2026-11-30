@@ -8,12 +8,16 @@ import 'dart:async';
 import 'dart:ui' show PictureRecorder;
 
 import 'package:bao_xterm/headless/public/terminal.dart';
-import 'package:finalshell/terminal/terminal_paint_cache.dart';
-import 'package:finalshell/terminal/terminal_screen.dart';
+import 'package:fineshell/terminal/terminal_paint_cache.dart';
+import 'package:fineshell/terminal/terminal_screen.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-Future<Terminal> _terminalWith(String data, {int rows = 5, int columns = 40}) async {
+Future<Terminal> _terminalWith(
+  String data, {
+  int rows = 5,
+  int columns = 40,
+}) async {
   final terminal = Terminal();
   terminal.resize(columns, rows);
   final done = Completer<void>();
@@ -75,11 +79,7 @@ void main() {
 
     // 再画一帧，内容完全一样。
     _paint(cache, terminal, rows: 5, columns: 40);
-    expect(
-      cache.cachedLines,
-      first,
-      reason: '缓存条目数不该变（没有新增行被录）',
-    );
+    expect(cache.cachedLines, first, reason: '缓存条目数不该变（没有新增行被录）');
     cache.dispose();
   });
 

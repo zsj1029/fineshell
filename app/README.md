@@ -1,4 +1,4 @@
-# finalshell
+# fineshell
 
 A new Flutter project.
 

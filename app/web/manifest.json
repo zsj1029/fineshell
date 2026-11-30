@@ -1,6 +1,6 @@
 {
-    "name": "finalshell",
-    "short_name": "finalshell",
+    "name": "fineshell",
+    "short_name": "fineshell",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",

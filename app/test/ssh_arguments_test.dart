@@ -1,7 +1,8 @@
 /// 连接参数：这些值不对就连不上，而且很难从现象反推，所以逐个断言。
 library;
 
-import 'package:finalshell/session/host_session.dart';
+import 'package:fineshell/hosts/host_profile.dart' show AuthMethod;
+import 'package:fineshell/session/host_session.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -46,7 +47,10 @@ void main() {
     });
 
     test('空私钥路径不写 -i', () {
-      final args = HostSession.sshArguments(destination: 'h', privateKeyPath: '');
+      final args = HostSession.sshArguments(
+        destination: 'h',
+        privateKeyPath: '',
+      );
       expect(args, isNot(contains('-i')));
     });
 
@@ -70,6 +74,45 @@ void main() {
       for (final option in options) {
         expect(option, contains('='), reason: '"$option" 不像 key=value');
       }
+    });
+
+    test('密码模式只走密码 / keyboard-interactive，禁用公钥', () {
+      final args = HostSession.sshArguments(
+        destination: 'h',
+        auth: AuthMethod.password,
+        privateKeyPath: '/should/not/be/used',
+      );
+      expect(
+        args,
+        containsAll(['PreferredAuthentications=password,keyboard-interactive']),
+      );
+      expect(args, containsAll(['PubkeyAuthentication=no']));
+      expect(args, isNot(contains('-i')));
+    });
+
+    test('私钥模式只走公钥，并限定指定文件', () {
+      final args = HostSession.sshArguments(
+        destination: 'h',
+        auth: AuthMethod.privateKey,
+        privateKeyPath: '/k',
+      );
+      expect(args, containsAll(['PreferredAuthentications=publickey']));
+      expect(args, containsAll(['IdentitiesOnly=yes']));
+      expect(args, containsAll(['-i', '/k']));
+      expect(args, isNot(contains('PubkeyAuthentication=no')));
+    });
+
+    test('跟随 ssh 配置时不额外限制认证方式', () {
+      final args = HostSession.sshArguments(
+        destination: 'h',
+        auth: AuthMethod.sshConfig,
+      );
+      expect(args, isNot(contains('PubkeyAuthentication=no')));
+      expect(args, isNot(contains('IdentitiesOnly=yes')));
+      expect(
+        args.where((a) => a.startsWith('PreferredAuthentications=')),
+        isEmpty,
+      );
     });
   });
 }

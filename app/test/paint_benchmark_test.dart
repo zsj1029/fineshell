@@ -8,12 +8,16 @@ import 'dart:async';
 import 'dart:ui' show PictureRecorder;
 
 import 'package:bao_xterm/headless/public/terminal.dart';
-import 'package:finalshell/terminal/terminal_paint_cache.dart';
-import 'package:finalshell/terminal/terminal_screen.dart';
+import 'package:fineshell/terminal/terminal_paint_cache.dart';
+import 'package:fineshell/terminal/terminal_screen.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-Future<Terminal> _terminal(String data, {int rows = 40, int columns = 120}) async {
+Future<Terminal> _terminal(
+  String data, {
+  int rows = 40,
+  int columns = 120,
+}) async {
   final terminal = Terminal();
   terminal.resize(columns, rows);
   final done = Completer<void>();
@@ -45,7 +49,13 @@ void main() {
   });
 
   /// 逐帧全量重画（旧做法）。
-  void paintWithoutCache(Terminal terminal, Canvas canvas, int rows, int columns, int top) {
+  void paintWithoutCache(
+    Terminal terminal,
+    Canvas canvas,
+    int rows,
+    int columns,
+    int top,
+  ) {
     final buffer = terminal.buffer.active;
     final nullCell = buffer.getNullCell();
     for (var row = 0; row < rows; row++) {
@@ -123,11 +133,14 @@ void main() {
     }
     plainWatch.stop();
 
-    final ratio = plainWatch.elapsedMicroseconds /
+    final ratio =
+        plainWatch.elapsedMicroseconds /
         cachedWatch.elapsedMicroseconds.clamp(1, 1 << 62);
     // ignore: avoid_print
-    print('静态画面 $frames 帧：缓存 ${cachedWatch.elapsedMilliseconds}ms，'
-        '全量 ${plainWatch.elapsedMilliseconds}ms，快 ${ratio.toStringAsFixed(1)}x');
+    print(
+      '静态画面 $frames 帧：缓存 ${cachedWatch.elapsedMilliseconds}ms，'
+      '全量 ${plainWatch.elapsedMilliseconds}ms，快 ${ratio.toStringAsFixed(1)}x',
+    );
 
     expect(
       ratio,

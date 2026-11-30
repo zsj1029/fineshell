@@ -21,10 +21,7 @@ import 'package:flutter/widgets.dart';
 
 /// 把输入法的文字接进终端。
 class TerminalIme {
-  TerminalIme({
-    required this.onText,
-    required this.onComposition,
-  });
+  TerminalIme({required this.onText, required this.onComposition});
 
   /// 已提交的文字，发给 PTY。
   final void Function(String text) onText;
@@ -115,11 +112,7 @@ class _ImeClient implements TextInputClient {
     if (connection == null) return;
     connection.setEditableSizeAndTransform(
       _owner._cell,
-      Matrix4.translationValues(
-        _owner._cursor.dx,
-        _owner._cursor.dy,
-        0,
-      ),
+      Matrix4.translationValues(_owner._cursor.dx, _owner._cursor.dy, 0),
     );
   }
 

@@ -12,6 +12,12 @@ fs-agent.exe
 fs-agent-linux-*
 fs-agent-darwin-*
 
+# 打包进应用的 agent 二进制：由 tool/collect_agents.dart 生成，不进版本库
+app/assets/agent/fs-agent-*
+
+# IP 归属地只用到 .metadb（见 app/pubspec.yaml），其余数据文件不进版本库
+app/assets/geoip/*.dat
+
 # 本地配置与凭据
 *.json.tmp
 .flutter-plugins

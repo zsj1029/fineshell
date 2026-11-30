@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "dev.finalshell" "\0"
-            VALUE "FileDescription", "finalshell" "\0"
+            VALUE "CompanyName", "dev.fineshell" "\0"
+            VALUE "FileDescription", "fineshell" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "finalshell" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 dev.finalshell. All rights reserved." "\0"
-            VALUE "OriginalFilename", "finalshell.exe" "\0"
-            VALUE "ProductName", "finalshell" "\0"
+            VALUE "InternalName", "fineshell" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 dev.fineshell. All rights reserved." "\0"
+            VALUE "OriginalFilename", "fineshell.exe" "\0"
+            VALUE "ProductName", "fineshell" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

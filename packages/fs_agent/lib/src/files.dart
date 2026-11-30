@@ -96,11 +96,7 @@ class FileService {
     }
     try {
       final bytes = await file.readAsBytes();
-      return {
-        'path': path,
-        'size': bytes.length,
-        'data': base64Encode(bytes),
-      };
+      return {'path': path, 'size': bytes.length, 'data': base64Encode(bytes)};
     } on FileSystemException catch (error) {
       throw _wrap(error, path);
     }
@@ -111,20 +107,17 @@ class FileService {
     final map = _asMap(params, 'fs.write');
     final path = map['path'];
     if (path is! String || path.isEmpty) {
-      throw const RpcError(
-RpcError.invalidParams, 'fs.write 需要 path');
+      throw const RpcError(RpcError.invalidParams, 'fs.write 需要 path');
     }
     final data = map['data'];
     if (data is! String) {
-      throw const RpcError(
-RpcError.invalidParams, 'fs.write 需要 base64 的 data');
+      throw const RpcError(RpcError.invalidParams, 'fs.write 需要 base64 的 data');
     }
     final Uint8List bytes;
     try {
       bytes = base64Decode(data);
     } on FormatException {
-      throw const RpcError(
-RpcError.invalidParams, 'data 不是合法的 base64');
+      throw const RpcError(RpcError.invalidParams, 'data 不是合法的 base64');
     }
     try {
       final file = File(path);
@@ -154,8 +147,7 @@ RpcError.invalidParams, 'data 不是合法的 base64');
     final from = map['from'];
     final to = map['to'];
     if (from is! String || to is! String) {
-      throw const RpcError(
-RpcError.invalidParams, 'fs.rename 需要 from 与 to');
+      throw const RpcError(RpcError.invalidParams, 'fs.rename 需要 from 与 to');
     }
     try {
       final type = await FileSystemEntity.type(from, followLinks: false);
@@ -179,8 +171,7 @@ RpcError.invalidParams, 'fs.rename 需要 from 与 to');
     final map = _asMap(params, 'fs.delete');
     final path = map['path'];
     if (path is! String || path.isEmpty) {
-      throw const RpcError(
-RpcError.invalidParams, 'fs.delete 需要 path');
+      throw const RpcError(RpcError.invalidParams, 'fs.delete 需要 path');
     }
     final recursive = map['recursive'] as bool? ?? false;
     try {
@@ -230,10 +221,7 @@ RpcError.invalidParams, 'fs.delete 需要 path');
     // 用 `stat`（跟随链接）拿大小与时间，但类型用 `type`（不跟随）判断，
     // 这样链接本身显示成链接，而大小与时间指向目标——和文件管理器一致。
     final stat = await entity.stat();
-    final type = await FileSystemEntity.type(
-      entity.path,
-      followLinks: false,
-    );
+    final type = await FileSystemEntity.type(entity.path, followLinks: false);
     return FileEntry(
       name: _basename(entity.path),
       path: entity.path,
@@ -258,16 +246,14 @@ RpcError.invalidParams, 'fs.delete 需要 path');
     final map = _asMap(params, method);
     final path = map['path'];
     if (path is! String || path.isEmpty) {
-      throw RpcError(
-RpcError.invalidParams, '$method 需要 path');
+      throw RpcError(RpcError.invalidParams, '$method 需要 path');
     }
     return path;
   }
 
   static Map<String, Object?> _asMap(Object? params, String method) {
     if (params is Map) return params.cast<String, Object?>();
-    throw RpcError(
-RpcError.invalidParams, '$method 需要对象参数');
+    throw RpcError(RpcError.invalidParams, '$method 需要对象参数');
   }
 
   /// 把文件系统异常转成两端都能辨认的业务异常。
@@ -280,12 +266,13 @@ RpcError.invalidParams, '$method 需要对象参数');
       2 || 3 => FileNotFoundFailure(path), // ENOENT
       13 => PermissionFailure(path), // EACCES
       17 => AlreadyExistsFailure(path), // EEXIST
-      _ => error.osError?.message.contains('denied') ?? false
-          ? PermissionFailure(path)
-          : RemoteException(
-              error.message.isEmpty ? '$path: $error' : error.message,
-              type: error.runtimeType.toString(),
-            ),
+      _ =>
+        error.osError?.message.contains('denied') ?? false
+            ? PermissionFailure(path)
+            : RemoteException(
+                error.message.isEmpty ? '$path: $error' : error.message,
+                type: error.runtimeType.toString(),
+              ),
     };
   }
 }

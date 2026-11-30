@@ -43,7 +43,8 @@ void main() {
     final client = _clientFor(agent);
     try {
       final hello = await client.connect();
-      expect(hello.agent, '0.1.0');
+      // 版本号每次发版都会变，这里只校验格式；具体值由 agent 决定。
+      expect(hello.agent, matches(r'^\d+\.\d+\.\d+$'));
       expect(hello.version, 1);
       expect(hello.capabilities, containsAll(['pty.v1', 'exec.v1', 'fs.v1']));
       expect(hello.host.paths, Platform.isWindows ? 'windows' : 'posix');

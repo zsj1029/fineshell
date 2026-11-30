@@ -64,9 +64,7 @@ void main() {
       final file = File(path('f.txt'))..writeAsStringSync('x');
       await expectLater(
         files.list({'path': file.path}),
-        throwsA(
-          isA<PathIsDirectoryFailure>(),
-        ),
+        throwsA(isA<PathIsDirectoryFailure>()),
       );
     });
 
@@ -74,20 +72,13 @@ void main() {
       await expectLater(
         files.list(const <String, Object?>{}),
         throwsA(
-          isA<RpcError>().having(
-            (e) => e.code,
-            'code',
-            RpcError.invalidParams,
-          ),
+          isA<RpcError>().having((e) => e.code, 'code', RpcError.invalidParams),
         ),
       );
     });
 
     test('参数不是对象时报错', () async {
-      await expectLater(
-        files.list('nope'),
-        throwsA(isA<RpcError>()),
-      );
+      await expectLater(files.list('nope'), throwsA(isA<RpcError>()));
     });
   });
 
@@ -108,16 +99,27 @@ void main() {
     });
 
     test('写入时创建父目录', () async {
-      final nested = path('a${Platform.pathSeparator}b'
-          '${Platform.pathSeparator}c.txt');
-      await files.write({'path': nested, 'data': base64Encode([1, 2])});
+      final nested = path(
+        'a${Platform.pathSeparator}b'
+        '${Platform.pathSeparator}c.txt',
+      );
+      await files.write({
+        'path': nested,
+        'data': base64Encode([1, 2]),
+      });
       expect(File(nested).existsSync(), isTrue);
     });
 
     test('写入是原子的：覆盖时不留 .fs-tmp', () async {
       final file = path('f.txt');
-      await files.write({'path': file, 'data': base64Encode([1])});
-      await files.write({'path': file, 'data': base64Encode([2, 3])});
+      await files.write({
+        'path': file,
+        'data': base64Encode([1]),
+      });
+      await files.write({
+        'path': file,
+        'data': base64Encode([2, 3]),
+      });
       expect(File('$file.fs-tmp').existsSync(), isFalse);
       expect(File(file).readAsBytesSync(), [2, 3]);
     });
@@ -127,9 +129,7 @@ void main() {
       File(path('big.bin')).writeAsBytesSync(List.filled(100, 0));
       await expectLater(
         small.read({'path': path('big.bin')}),
-        throwsA(
-          isA<FileTooLargeFailure>().having((e) => e.size, 'size', 100),
-        ),
+        throwsA(isA<FileTooLargeFailure>().having((e) => e.size, 'size', 100)),
       );
     });
 
@@ -137,11 +137,7 @@ void main() {
       await expectLater(
         files.write({'path': path('x'), 'data': '!!!'}),
         throwsA(
-          isA<RpcError>().having(
-            (e) => e.code,
-            'code',
-            RpcError.invalidParams,
-          ),
+          isA<RpcError>().having((e) => e.code, 'code', RpcError.invalidParams),
         ),
       );
     });
@@ -149,17 +145,17 @@ void main() {
     test('读不存在的文件报 FileNotFound', () async {
       await expectLater(
         files.read({'path': path('nope')}),
-        throwsA(
-          isA<FileNotFoundFailure>(),
-        ),
+        throwsA(isA<FileNotFoundFailure>()),
       );
     });
   });
 
   group('mkdir / rename / delete', () {
     test('mkdir 递归创建', () async {
-      final target = path('x${Platform.pathSeparator}y'
-          '${Platform.pathSeparator}z');
+      final target = path(
+        'x${Platform.pathSeparator}y'
+        '${Platform.pathSeparator}z',
+      );
       await files.mkdir({'path': target});
       expect(Directory(target).existsSync(), isTrue);
     });
@@ -180,9 +176,7 @@ void main() {
     test('rename 不存在的项报 FileNotFound', () async {
       await expectLater(
         files.rename({'from': path('nope'), 'to': path('x')}),
-        throwsA(
-          isA<FileNotFoundFailure>(),
-        ),
+        throwsA(isA<FileNotFoundFailure>()),
       );
     });
 
@@ -226,9 +220,7 @@ void main() {
     test('不存在报 FileNotFound', () async {
       await expectLater(
         files.stat({'path': path('nope')}),
-        throwsA(
-          isA<FileNotFoundFailure>(),
-        ),
+        throwsA(isA<FileNotFoundFailure>()),
       );
     });
   });
@@ -237,10 +229,7 @@ void main() {
     test('给出家目录与路径风格', () {
       final environment = FileService.environment();
       expect(environment['home'], isNotEmpty);
-      expect(
-        environment['paths'],
-        Platform.isWindows ? 'windows' : 'posix',
-      );
+      expect(environment['paths'], Platform.isWindows ? 'windows' : 'posix');
     });
   });
 }

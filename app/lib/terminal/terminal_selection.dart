@@ -30,4 +30,3 @@ class TerminalSelection {
     endColumn: endColumn ?? this.endColumn,
   );
 }
-

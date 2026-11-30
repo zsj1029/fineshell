@@ -41,8 +41,8 @@ docs/
 | 进程表 | ✅ | PID/用户/内存/CPU/名称·命令/位置，可排序可过滤 |
 | 监控降级 | ✅ | 采集器不可用时说明原因，不静默少数据 |
 | 断线保活 | ✅ | 守护进程 + 通道复用，真机验证 |
-| 主机管理 | ✅ | 配置持久化、分组、编辑表单、会话 id 记忆 |
-| 本地终端 | ✅ | 直接起 agent，不走 ssh |
+| 主机管理 | ✅ | 配置持久化、分组、编辑表单；agent 首次连接自动上传 |
+| 本地终端 | ✅ | 应用直接起打包的 fs-agent（不涉及 ssh/WMI），首次使用解压到应用数据目录 |
 | 跳板机 | ⏸ | 按目标暂不做（`~/.ssh/config` 的 ProxyJump 仍由系统 ssh 处理） |
 
 ## 验证记录
@@ -65,15 +65,24 @@ docs/
 | 项 | 说明 |
 |---|---|
 | **macOS** | 没有机器。`addchdir_np`、`TIOCSWINSZ` 常量、设两次窗口大小这几处按文档写 |
-| **Windows 守护进程** | 需要 WMI 脱离 sshd。Windows 上打日志后降级为一次性模式：能用，断线丢会话 |
+| **Windows 守护进程** | 只有*远程 Windows 主机*的断线保活需要 WMI 脱离 sshd；本地终端是应用直接起 `fs-agent.exe` 子进程，不涉及 WMI，也不走 ssh |
 | 渲染性能 | 每帧重建可见行的 TextPainter，没有 picture 缓存。`cat` 大文件会卡 |
 | 监控历史 | 只有客户端侧 2 分钟滚动窗口。agent 侧环形缓冲（1 小时 / 6 小时 / 7 天降采样）是下一步 |
 
 ## 怎么跑
 
 ```sh
-# 编 agent
+# 编 agent（本机）
 cd packages/fs_agent && dart run tool/build_agent.dart
+
+# 交叉编远端用的 Linux agent（Dart 3.14+ 支持 --target-os / --target-arch）
+cd packages/fs_agent && dart compile exe bin/agent.dart \
+  --target-os linux --target-arch x64 -o ../../build/fs-agent-linux-x64
+# arm64 同理，换成 --target-arch arm64、文件名 fs-agent-linux-arm64
+
+# 把 build/ 里的各平台 agent 收集进应用资源（发布/跑界面之前）
+# 也会把本机 agent 收成 fs-agent-<host-platform>，本地终端用它
+cd app && dart run tool/collect_agents.dart
 
 # 测试
 cd packages/fs_protocol && dart test
@@ -90,7 +99,45 @@ cd app && flutter run -d windows
 # 真机验收
 dart run packages/fs_client/tool/feature_smoke.dart root@host /path/to/fs-agent
 dart run packages/fs_client/tool/daemon_smoke.dart root@host /path/to/fs-agent
+
+# 自动部署 + 守护进程生命周期（会改远端 ~/.finalshell/agent/，只在测试机跑）
+cd app && dart run tool/deploy_smoke.dart root@host '密码'
 ```
+
+`deploy_smoke.dart` 走应用自己的 `HostSession`：密码认证 → 探测/上传 →
+握手 → 终端 → `session.end` → 重新连接（第一次就要成功）→ 杀掉守护进程，
+验证 `--resume` 收到 `FS-GONE` 后停止重拨。
+
+**每轮改动收尾**：涉及代码的改动最后都要构建最新 Windows 桌面版。一条命令：
+
+```powershell
+cd app
+powershell -ExecutionPolicy Bypass -File tool/build_windows.ps1
+```
+
+它会重编 Windows / Linux x64 / Linux arm64 三个 agent、收集进
+`app/assets/agent/`，再 `flutter build windows --debug`。只改 app Dart 代码时
+也可以直接 `flutter build windows --debug`。产物：
+`app/build/windows/x64/runner/Debug/fineshell.exe`。
+
+框架级错误（build/layout/断言）的完整堆栈会写到
+`%APPDATA%\FinalShell\flutter-errors.log`（超过 512 KiB 重来）。红屏只显示
+一句话，排查这类问题先看这个文件。
+
+## 登录方式与连接取消
+
+| 登录方式 | ssh 参数 | 说明 |
+|---|---|---|
+| 跟随 ssh 配置（推荐） | 不额外限制 | 用 `~/.ssh/config`、ssh-agent、默认密钥；应用不接触凭据 |
+| 密码 | `PreferredAuthentications=password,keyboard-interactive` + `PubkeyAuthentication=no` | 连接时 askpass 弹窗，不落盘；支持一次性验证码 |
+| 私钥文件 | `PreferredAuthentications=publickey` + `-i <path>` + `IdentitiesOnly=yes` | 有口令同样弹窗；不会让 ssh-agent 里别的密钥抢先 |
+
+连接中的转圈旁边有「取消」：`ConnectCancelToken` 会杀掉 ssh 进程并立刻结束握手等待
+（只杀进程不够——可续传通道不会因为链路断开而结束）。ssh 另加
+`ConnectTimeout=15`，被防火墙丢包时也不会无限等。
+
+首次连接会自动上传 agent 到 `~/.finalshell/agent/<version>/fs-agent`，
+一般不需要手动 scp。手动验收仍可以用 `/path/to/fs-agent` 走直接路径。
 
 ## 守护进程
 
@@ -104,6 +151,14 @@ ssh（桥，随时会断）
 拔网线之后：远端终端、正在跑的命令、写了一半的 `vim` 缓冲都还在；
 重连时把新传输接到**同一条通道**（`reattach`），通道补齐断线期间的消息。
 会话最多保留 3 小时（`--grace`）。
+
+- **每次应用启动都是新会话 id**：不要跨进程复用旧 id，旧守护进程的通道
+  计数和新客户端对不上，会判 `mismatch`。
+- 应用正常关闭 / 切主机发 `session.end`，守护进程立刻退出；崩溃才靠宽限期。
+- **Windows 点窗口 X**：runner 在 `WM_CLOSE` 时不直接销毁，而是通过 `fineshell/window` 通道让 Dart 先 `session.end`，清理完再回调 `destroy`。默认 runner 不会触发 Flutter 的 `onExitRequested`，别依赖它。
+- 应用被强杀时 `session.end` 送不到：主机配置里的 `lastSessionId` 会在**下次连接**时先杀掉遗留 daemon，只用于清理、不用于恢复。
+- 重连带 `--resume`；守护进程不在时桥回 `FS-GONE`，客户端停止重拨。
+- 断线期间指标不采、大文件读暂停（`AgentSession.isLinked`）。
 
 **两条关键约束**（都是实测踩出来的）：
 

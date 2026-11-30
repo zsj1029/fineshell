@@ -1,10 +1,9 @@
 /// 主机配置的存取：格式、往返、损坏处理、分组。
 library;
 
-
 import 'dart:io';
 
-import 'package:finalshell/hosts/host_profile.dart';
+import 'package:fineshell/hosts/host_profile.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -61,6 +60,16 @@ void main() {
       expect(profile.auth, AuthMethod.sshConfig);
     });
 
+    test('lastSessionId 往返（只用于清理）', () {
+      final profile = HostProfile.create(host: 'h')
+          .copyWith(lastSessionId: 'abc123');
+      expect(HostProfile.fromJson(profile.toJson()).lastSessionId, 'abc123');
+      expect(
+        HostProfile.create(host: 'h').toJson().containsKey('lastSessionId'),
+        isFalse,
+      );
+    });
+
     test('destination 带用户名，端口另传', () {
       expect(
         HostProfile.create(host: 'h', username: 'root').destination,
@@ -80,7 +89,9 @@ void main() {
     });
 
     test('id 唯一', () {
-      final ids = {for (var i = 0; i < 500; i++) HostProfile.create(host: 'h').id};
+      final ids = {
+        for (var i = 0; i < 500; i++) HostProfile.create(host: 'h').id,
+      };
       expect(ids.length, 500);
     });
   });

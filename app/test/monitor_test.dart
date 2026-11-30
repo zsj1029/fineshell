@@ -4,7 +4,7 @@
 /// 错一位——在这里就能测出来。
 library;
 
-import 'package:finalshell/monitor/monitor_page.dart';
+import 'package:fineshell/monitor/monitor_page.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -21,11 +21,7 @@ void main() {
         'bond0',
         'em1',
       ]) {
-        expect(
-          isDisplayableInterface(name),
-          isTrue,
-          reason: '$name 是真实网卡',
-        );
+        expect(isDisplayableInterface(name), isTrue, reason: '$name 是真实网卡');
       }
     });
 

@@ -6,8 +6,8 @@ library;
 import 'dart:async';
 
 import 'package:bao_xterm/headless/public/terminal.dart';
-import 'package:finalshell/terminal/terminal_controller.dart';
-import 'package:finalshell/terminal/terminal_selection.dart';
+import 'package:fineshell/terminal/terminal_controller.dart';
+import 'package:fineshell/terminal/terminal_selection.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Future<Terminal> _terminalWith(String data, {int rows = 5}) async {
@@ -27,12 +27,17 @@ void main() {
       final terminal = await _terminalWith(lines);
       final controller = TerminalController(terminal: terminal);
 
-      expect(terminal.buffer.active.viewportY, terminal.buffer.active.baseY,
-          reason: '新输出后应停在底部');
+      expect(
+        terminal.buffer.active.viewportY,
+        terminal.buffer.active.baseY,
+        reason: '新输出后应停在底部',
+      );
 
       controller.scroll(-5);
-      expect(terminal.buffer.active.viewportY,
-          lessThan(terminal.buffer.active.baseY));
+      expect(
+        terminal.buffer.active.viewportY,
+        lessThan(terminal.buffer.active.baseY),
+      );
       expect(controller.pinnedToBottom, isFalse);
 
       controller.scrollToBottom();
@@ -67,8 +72,11 @@ void main() {
       terminal.write('\r\nyet more\r\n', () => done2.complete());
       await done2.future;
       controller.followOutput();
-      expect(terminal.buffer.active.viewportY, watched,
-          reason: '用户在看历史时不该被拽回底部');
+      expect(
+        terminal.buffer.active.viewportY,
+        watched,
+        reason: '用户在看历史时不该被拽回底部',
+      );
     });
   });
 
@@ -140,12 +148,7 @@ void main() {
       final terminal = await _terminalWith('text');
       final controller = TerminalController(terminal: terminal);
       controller.select(
-        TerminalSelection(
-          startRow: 0,
-          startColumn: 0,
-          endRow: 0,
-          endColumn: 2,
-        ),
+        TerminalSelection(startRow: 0, startColumn: 0, endRow: 0, endColumn: 2),
       );
       controller.clearSelection();
       expect(controller.selectedText(), isEmpty);
@@ -156,15 +159,22 @@ void main() {
       final terminal = await _terminalWith(lines);
       final controller = TerminalController(terminal: terminal);
       controller.select(
-        TerminalSelection(
-          startRow: 0,
-          startColumn: 0,
-          endRow: 0,
-          endColumn: 3,
-        ),
+        TerminalSelection(startRow: 0, startColumn: 0, endRow: 0, endColumn: 3),
       );
       controller.scroll(-3);
       expect(controller.selection, isNull);
+    });
+
+    test('全选包含回滚区和当前屏', () async {
+      final lines = List.generate(30, (i) => 'line-$i').join('\r\n');
+      final terminal = await _terminalWith(lines);
+      final controller = TerminalController(terminal: terminal);
+
+      controller.selectAll();
+      final text = controller.selectedText();
+      expect(text, contains('line-0'));
+      expect(text, contains('line-29'));
+      expect(controller.selection, isNotNull);
     });
   });
 }

@@ -68,7 +68,7 @@ class ResumableChannel {
   ResumableChannel({
     this.heartbeat = const Duration(seconds: 5),
     this.silence = const Duration(seconds: 30),
-    this.maxUnlinked = 128 << 20,
+    this.maxUnlinked = 32 << 20,
   });
 
   /// 多久确认一次（兼心跳）。
@@ -149,6 +149,40 @@ class ResumableChannel {
     _link = attached;
     attached.start();
     return attached.gone.future;
+  }
+
+  /// 用 [link] 接着跑，等它完成握手（收到对端的 `H`）再返回。
+  ///
+  /// 和 [attach] 不同：返回的 Future 在**连上**时完成，而不是在链路消失
+  /// 时。重连时等这个；链路在握手前断了会以 [StateError] 结束，调用方
+  /// 可以据此安排下一次重试。
+  Future<void> attachAndWait(ChannelLink link) {
+    if (isClosed) {
+      link.close();
+      return Future<void>.error(StateError('通道已结束'));
+    }
+    final ready = Completer<void>();
+    // 先订阅再 attach：广播流会丢掉订阅之前的事件。
+    final changes = _links.stream.listen(
+      (up) {
+        if (up && !ready.isCompleted) ready.complete();
+      },
+      onDone: () {
+        if (!ready.isCompleted) {
+          ready.completeError(StateError('通道在链路握手前结束'));
+        }
+      },
+    );
+    final gone = attach(link);
+    // 测试里用同步流时，握手可能在 attach() 里就完成了，之后不会再有
+    // true 事件；补一次检查。
+    if (linked && !ready.isCompleted) ready.complete();
+    unawaited(gone.then((_) {
+      if (!ready.isCompleted) {
+        ready.completeError(StateError('链路在握手前断开'));
+      }
+    }));
+    return ready.future.whenComplete(() => changes.cancel());
   }
 
   /// 丢掉当前连接，视同断线：下一个 [attach] 接着跑。

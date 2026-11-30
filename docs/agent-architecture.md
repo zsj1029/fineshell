@@ -71,6 +71,43 @@ binary bytes   : [u32 streamId][u64 offset][raw]
 
 只有一层成帧：续传所需的 seq/received 与消息类型放在同一个帧里，避免两层长度前缀。
 
+### 连接生命周期（自动部署 + 断线重连）
+
+```
+应用启动
+  └─ 新会话 id（不持久化）
+       └─ ssh host -- sh -c '<bootstrap>'
+            ├─ FS-PROBE Linux x86_64          ← 探测平台
+            ├─ FS-PRESENT → exec 桥            ← 该版本已在
+            └─ FS-NEED → 等二进制 → FS-READY → exec 桥   ← 首次/升级
+                  └─ 桥：socket 上有守护进程？
+                       ├─ 有 → 接上
+                       └─ 没有 → 拉起 --daemon（detached）→ 接上
+                            └─ hello 握手 → 终端
+
+网络断开（应用还开着）
+  └─ 通道保留计数与未确认消息；退避重拨同一个 id，带 --resume
+       ├─ 守护进程在 → 接回原会话，终端/命令继续
+       └─ 不在 → 桥回 FS-GONE → 通道结束，停止重拨，提示重新连接
+
+应用关闭 / 切主机
+  └─ session.end → 守护进程答复后退出，PTY 子进程结束；不等宽限期
+     （Windows 上由 runner 在 WM_CLOSE 时通过 `fineshell/window` 通道
+      通知 Dart 先清理，再销毁窗口）
+
+应用崩溃 / 被强杀
+  └─ 没机会发 session.end；守护进程按宽限期（3 小时）退出
+```
+
+要点：
+
+- **跨应用重启不复用会话 id。** 新客户端的通道计数从 0 开始，旧守护进程的计数不是 0，复用旧 id 会被判 `mismatch`：第一次连接失败、旧会话被结束，第二次才成功。这正是「重开程序后第一次或多次连接失败」的原因。现在每次启动都是新会话；旧守护进程由 `session.end`（正常关闭）或宽限期（崩溃）收掉。
+- **遗留守护进程兜底**：主机配置里存最近一次会话 id（`lastSessionId`，**只用于清理**）。下次连接时 bootstrap 先在远端 `pkill --daemon <旧 id>` 并删掉对应 socket/log，再启动新会话。这样应用被强杀、`session.end` 没送到时也不会越积越多。
+- `FS-GONE` 只在 `--resume` 时出现。首次连接没有它，桥找不到 socket 就新起守护进程。
+- 上传只发生在首次或版本变化时（路径带版本）；之后 `FS-PRESENT` 直接 `exec`，探测只多一行输出。
+- 上传走 ssh 的 stdin（`head -c` 精确切长度），不依赖 scp；二进制按平台打包在应用里，见 `packages/fs_client/lib/src/bootstrap.dart` 与 `app/tool/collect_agents.dart`。
+- 认证（密码、一次性验证码）由 askpass 在 bootstrap 之前完成；探测、上传、启动共用一条 ssh，不会重复认证。
+
 ## 5. 握手
 
 ```jsonc
@@ -108,9 +145,8 @@ binary bytes   : [u32 streamId][u64 offset][raw]
 | 能做什么 | exec / pty / fs / 基础指标 | **只读采集**（SMART、dmesg、容器、libvirt） |
 | 绝不能做 | 提权执行 | 提供 shell |
 
-- 系统级安装：`/usr/local/lib/fs-agent/` + systemd unit，一次性 sudo。
-- 用户级安装：`~/.local/share/fs-agent/<version>/` + `systemctl --user` 单元（崩溃重启、经 journal 记日志），不碰系统目录。
-- 用户需自行 `loginctl enable-linger $USER`，否则 ssh 断开后 user slice 被回收。
+- **会话守护进程不安装。** 首次连接时自动上传到 `~/.finalshell/agent/<version>/fs-agent`，由 `--session` 按需拉起；没有 systemd unit，也不要求 `enable-linger`。应用关掉时发 `session.end` 立刻退出；崩溃时按宽限期退出。
+- 系统级只读采集（可选）仍在 `/usr/local/lib/fs-agent/` + systemd unit，一次性 sudo，供 SMART / dmesg 这类需要 root 的采集器用。
 - 系统级不可用时，用户级仍完整可用，只是 `degraded` 里的采集器灰掉。
 
 ## 7. 监控

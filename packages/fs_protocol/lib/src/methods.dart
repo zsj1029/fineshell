@@ -11,6 +11,12 @@ class Methods {
   // ---- 握手 ----
   static const hello = 'hello';
 
+  /// 客户端要主动结束这个远端会话：`{}`。
+  ///
+  /// 守护进程收到后先答复，再关掉通道退出——不等宽限期。用户关掉应用、
+  /// 切到别的主机时发它；网络断开不会发，走宽限期。
+  static const sessionEnd = 'session.end';
+
   // ---- 命令执行（一次性，不带终端）----
   static const exec = 'exec';
   static const execKill = 'exec.kill';
@@ -77,6 +83,12 @@ class Methods {
   /// 单独一个方法而不是塞进采集器：进程表每行有用户名、命令行这些
   /// 字符串，而采集器的 [Sample] 只有数字。
   static const processList = 'process.list';
+
+  /// 单个进程的详情：`{pid}` → `{pid, cmdline, cwd, exe, environ, environUnavailable}`。
+  static const processDetail = 'process.detail';
+
+  /// 网络页：`{}` → `{listeners: [...], connections: [...]}`（数据来自 `ss`）。
+  static const netListen = 'net.listen';
 
   // ---- 流（二进制帧的结束通知；开启随请求结果）----
   static const streamEnded = 'stream.ended';

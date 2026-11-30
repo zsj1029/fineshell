@@ -90,6 +90,41 @@ void main() {
     });
   });
 
+  group('attachAndWait', () {
+    test('握手完成后才返回', () async {
+      final channel = ResumableChannel(heartbeat: const Duration(hours: 1));
+      final link = TestLink();
+      var done = false;
+      final waiting = channel.attachAndWait(link.link).then((_) => done = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(done, isFalse, reason: '还没收到 H，不能算连上');
+
+      link.feedLine('H0');
+      await waiting;
+      expect(done, isTrue);
+      expect(channel.linked, isTrue);
+    });
+
+    test('握手前断线时以 StateError 结束', () async {
+      final channel = ResumableChannel(heartbeat: const Duration(hours: 1));
+      final link = TestLink();
+      final waiting = channel.attachAndWait(link.link);
+      link.end();
+      await expectLater(waiting, throwsA(isA<StateError>()));
+    });
+
+    test('通道已结束时立即报错并关闭链路', () async {
+      final channel = ResumableChannel(heartbeat: const Duration(hours: 1));
+      channel.close();
+      final link = TestLink();
+      await expectLater(
+        channel.attachAndWait(link.link),
+        throwsA(isA<StateError>()),
+      );
+      expect(link.closed, isTrue);
+    });
+  });
+
   group('消息', () {
     test('一条消息往返', () async {
       final channel = ResumableChannel(heartbeat: const Duration(hours: 1));

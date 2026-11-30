@@ -33,10 +33,28 @@ class TransferService {
     required this.streams,
     this.chunkSize = 512 * 1024,
     this.maxWriteBytes = 64 << 30,
+    this.isLinked,
   });
 
   final RpcPeer peer;
   final Streams streams;
+
+  /// 传输通不通。读大文件、递归遍历时靠它暂停：
+  /// 断线期间读出来的每一块都会堆进通道的未确认队列。
+  final bool Function()? isLinked;
+
+  bool get linked => isLinked?.call() ?? true;
+
+  /// 断线时等一会儿再看，别空转。
+  ///
+  /// 同时看 [stream]：请求返回后 [RpcCall] 已经不再被追踪，客户端取消
+  /// 流（`stream/cancel`）不会让 `call.isCancelled` 变真；只看它会在断线
+  /// 且被取消时永远挂住。
+  Future<void> _waitForLink(RpcCall call, OutgoingStream stream) async {
+    while (!linked && !call.isCancelled && !stream.closed) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
 
   /// 每次读多大的块。512 KiB 是 base64 后约 680 KiB 一行，远小于常见
   /// 的帧上限，也足够摊薄 JSON 编码开销。
@@ -61,16 +79,14 @@ class TransferService {
     return {'streamId': stream.id, 'size': length, 'path': path};
   }
 
-  Future<void> _pump(
-    File file,
-    OutgoingStream stream,
-    RpcCall call,
-  ) async {
+  Future<void> _pump(File file, OutgoingStream stream, RpcCall call) async {
     RandomAccessFile? handle;
     var offset = 0;
     try {
       handle = await file.open();
-      while (!call.isCancelled) {
+      while (!call.isCancelled && !stream.closed) {
+        await _waitForLink(call, stream);
+        if (call.isCancelled || stream.closed) break;
         final chunk = await handle.read(chunkSize);
         if (chunk.isEmpty) break;
         stream.add(chunk);
@@ -134,10 +150,7 @@ class TransferService {
     try {
       bytes = base64Decode(data);
     } on FormatException {
-      throw const RpcError(
-        RpcError.invalidParams,
-        'data 不是合法的 base64',
-      );
+      throw const RpcError(RpcError.invalidParams, 'data 不是合法的 base64');
     }
     if (write.written + bytes.length > maxWriteBytes) {
       await _failWrite(id);
@@ -204,19 +217,21 @@ class TransferService {
         throw FileNotFoundFailure(root);
       }
       final isDirectory = type == FileSystemEntityType.directory;
-      final rootStat = await (isDirectory ? Directory(root) : File(root)).stat();
+      final rootStat = await (isDirectory ? Directory(root) : File(root))
+          .stat();
 
-      stream.addText(
-        jsonEncode(_entry(root, rootStat, isDirectory).toJson()),
-      );
+      stream.addText(jsonEncode(_entry(root, rootStat, isDirectory).toJson()));
       stream.addText('\n');
 
       // 文件不是目录：只报它自己一项，不往下遍历。
       if (!isDirectory) return;
 
-      await for (final entity
-          in Directory(root).list(recursive: true, followLinks: false)) {
-        if (call.isCancelled) break;
+      await for (final entity in Directory(
+        root,
+      ).list(recursive: true, followLinks: false)) {
+        if (call.isCancelled || stream.closed) break;
+        await _waitForLink(call, stream);
+        if (call.isCancelled || stream.closed) break;
         final stat = await entity.stat();
         // 类型用 `type`（不跟随链接）判，不要用 stat.type：对符号链接
         // stat 会跟随到目标，于是「指向目录的链接」被当成目录删两次。

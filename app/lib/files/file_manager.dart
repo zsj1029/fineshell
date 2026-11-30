@@ -163,7 +163,10 @@ class BrowsePaneState extends State<BrowsePane> {
               Expanded(
                 child: Text(
                   _path ?? '(未连接)',
-                  style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: scheme.onSurfaceVariant,
+                  ),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
@@ -302,8 +305,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
                   title: '本机',
                   home: _localHome(),
                   list: _listLocal,
-                  join: (parent, child) =>
-                      p.join(parent, child),
+                  join: (parent, child) => p.join(parent, child),
                   dirname: (path) => p.dirname(path),
                   isRoot: (path) => p.dirname(path) == path,
                   onActivate: (entry) {},
@@ -312,8 +314,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
                     icon: const Icon(Icons.arrow_forward, size: 16),
                     tooltip: '上传选中的到远端',
                     visualDensity: VisualDensity.compact,
-                    constraints:
-                        const BoxConstraints(minWidth: 28, minHeight: 28),
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
                     padding: EdgeInsets.zero,
                   ),
                 ),
@@ -347,8 +351,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
                     icon: const Icon(Icons.arrow_back, size: 16),
                     tooltip: '下载选中的到本机',
                     visualDensity: VisualDensity.compact,
-                    constraints:
-                        const BoxConstraints(minWidth: 28, minHeight: 28),
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
                     padding: EdgeInsets.zero,
                   ),
                 ),
@@ -480,11 +486,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
   /// **不要用 `replaceAll(p.separator, '/')`**：那只是替换字符，遇到
   /// 混合分隔符或 `..` 之类的段就会错。这里用 `p.split` 按本机规则切开，
   /// 再用 remotes 的规则拼回去——两边的规则明确分开。
-  static String _toRemote(
-    AgentClient client,
-    String root,
-    String relative,
-  ) => client.paths.joinAll([root, ...p.split(relative)]);
+  static String _toRemote(AgentClient client, String root, String relative) =>
+      client.paths.joinAll([root, ...p.split(relative)]);
 
   /// 递归上传目录。
   ///
@@ -497,8 +500,9 @@ class _FileManagerPageState extends State<FileManagerPage> {
     // 先用本机遍历收集清单。
     final files = <({String relative, String absolute, int size})>[];
     final directories = <String>[];
-    await for (final entity
-        in Directory(localRoot).list(recursive: true, followLinks: false)) {
+    await for (final entity in Directory(
+      localRoot,
+    ).list(recursive: true, followLinks: false)) {
       final relative = p.relative(entity.path, from: localRoot);
       final stat = await entity.stat();
       if (stat.type == FileSystemEntityType.directory) {
@@ -514,9 +518,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
     await _run('${source.name}（${files.length} 个文件）', () async {
       await client.makeDirectory(remoteRoot);
       for (final relative in directories) {
-        await client.makeDirectory(
-          _toRemote(client, remoteRoot, relative),
-        );
+        await client.makeDirectory(_toRemote(client, remoteRoot, relative));
       }
       for (final file in files) {
         final remotePath = _toRemote(client, remoteRoot, file.relative);
@@ -577,9 +579,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
         await File(target).writeAsBytes(bytes, flush: true);
         done += entry.size;
         if (total > 0) {
-          _say(
-            '${source.name}：${(done / total * 100).floor()}%',
-          );
+          _say('${source.name}：${(done / total * 100).floor()}%');
         }
       }
     });

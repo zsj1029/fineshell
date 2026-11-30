@@ -20,6 +20,8 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+import 'procfs.dart';
+
 /// 采集器需要的权限。
 enum Privilege {
   /// 普通用户即可。
@@ -43,7 +45,8 @@ class Availability {
   /// 不可用的原因，给用户看（「需要 root」而不是一个布尔值）。
   final String? reason;
 
-  Map<String, Object?> toJson() => ok ? {'ok': true} : {'ok': false, 'reason': reason};
+  Map<String, Object?> toJson() =>
+      ok ? {'ok': true} : {'ok': false, 'reason': reason};
 }
 
 /// 一次采样的结果：一组指标名 → 数值。
@@ -83,7 +86,8 @@ class HostProbe {
       final candidate = '$dir${Platform.pathSeparator}$name';
       if (File(candidate).existsSync()) return true;
       // Windows 上命令带 .exe。
-      if (Platform.isWindows && File('$candidate.exe').existsSync()) return true;
+      if (Platform.isWindows && File('$candidate.exe').existsSync())
+        return true;
     }
     return false;
   }
@@ -119,10 +123,8 @@ class HostProbe {
     if (Platform.isWindows) {
       return const HostProbe(isRoot: false, uid: -1);
     }
-    final uid = int.tryParse(
-          (Process.runSync('id', ['-u']).stdout as String).trim(),
-        ) ??
-        -1;
+    // 直接读 /proc/self/status，不调用 `id -u`。
+    final uid = ProcFs().selfUid() ?? -1;
     return HostProbe(isRoot: uid == 0, uid: uid);
   }
 }
@@ -152,10 +154,7 @@ class CollectorRegistry {
     try {
       return MapEntry(collector.name, await collector.probe(host));
     } on Object catch (error) {
-      return MapEntry(
-        collector.name,
-        Availability.unavailable('探测失败：$error'),
-      );
+      return MapEntry(collector.name, Availability.unavailable('探测失败：$error'));
     }
   }
 
@@ -243,8 +242,10 @@ class CpuCollector implements Collector {
       'usage': ((total - idle) / total * 100).clamp(0, 100),
       'cores': _cores,
       if (current.iowait >= 0)
-        'iowait':
-            ((current.iowait - previous.iowait) / total * 100).clamp(0, 100),
+        'iowait': ((current.iowait - previous.iowait) / total * 100).clamp(
+          0,
+          100,
+        ),
     };
   }
 
@@ -329,8 +330,10 @@ class MemoryCollector implements Collector {
       if (values['SwapTotal'] case final swap? when swap > 0) ...{
         'swapTotal': swap * 1024,
         'swapUsed': (swap - (values['SwapFree'] ?? 0)) * 1024,
-        'swapPercent':
-            ((swap - (values['SwapFree'] ?? 0)) / swap * 100).clamp(0, 100),
+        'swapPercent': ((swap - (values['SwapFree'] ?? 0)) / swap * 100).clamp(
+          0,
+          100,
+        ),
       },
     };
   }
@@ -384,47 +387,70 @@ class DiskUsageCollector implements Collector {
     if (Platform.isWindows) {
       return const Availability.unavailable('Windows 上暂不支持');
     }
-    return host.hasCommand('df')
+    return host.canRead('/proc/self/mounts')
         ? const Availability.available()
-        : const Availability.unavailable('没有 df 命令');
+        : const Availability.unavailable('读不到 /proc/self/mounts');
   }
 
+  /// 使用率来自 `/proc/self/mounts` + `statvfs(2)`，不调用 `df`。
+  ///
+  /// 跳过伪文件系统（内存文件系统、容器联合挂载、内核接口）：它们的
+  /// 「使用率」对运维没有意义，而且容器挂载会让界面一片重复。
   @override
   Future<Sample> sample() async {
-    // `df -P` 用 POSIX 格式（不会把长设备名折行），`-x tmpfs` 跳过内存
-    // 文件系统——它们的「使用率」对运维没有意义。
-    // `-x` 排除内存文件系统；这些的使用率对运维没有意义。
-    final result = await Process.run('df', [
-      '-P',
-      '-x', 'tmpfs',
-      '-x', 'devtmpfs',
-      '-x', 'squashfs', // snap 的只读镜像，全占 100%，纯噪音
-      '-x', 'overlay', // docker 的联合挂载，同上
-      '-x', 'nsfs',
-    ]);
-    if (result.exitCode != 0) return {};
+    final String text;
+    try {
+      text = File('/proc/self/mounts').readAsStringSync();
+    } on Object {
+      return {};
+    }
     final sample = <String, num>{};
     final seen = <String>{};
-    final lines = (result.stdout as String).trim().split('\n');
-    for (final line in lines.skip(1)) {
-      final parts = line.split(RegExp(r'\s+'));
-      if (parts.length < 6) continue;
-      final mount = parts.sublist(5).join(' ');
-      final percent = int.tryParse(parts[4].replaceAll('%', ''));
-      if (percent == null) continue;
-
-      // 过滤吊真实运维关心的分区：
-      // - /snap/*、/var/lib/docker/* 之类是容器与包的挂载，不是用户分区；
-      // - 同一设备挂多次（bind mount）只报一次，否则界面上一片重复。
-      if (_isNoiseMount(mount)) continue;
-      final device = parts.first;
-      if (!seen.add('$device:$mount')) continue;
-
+    for (final mount in parseMounts(text)) {
+      if (_isPseudoFileSystem(mount.fileSystem)) continue;
+      if (_isNoiseMount(mount.mountPoint)) continue;
+      // 同一设备挂多次（bind mount）只报一次。
+      if (!seen.add('${mount.device}:${mount.mountPoint}')) continue;
+      final vfs = Libc.statvfs(mount.mountPoint);
+      if (vfs == null) continue; // 没有权限或挂载已消失
       // 键名带上挂载点，界面按它分组。
-      sample['used_$mount'] = percent;
+      sample['used_${mount.mountPoint}'] = diskPercent(
+        total: vfs.total,
+        free: vfs.free,
+        available: vfs.available,
+      );
     }
     return sample;
   }
+
+  /// 伪文件系统：`df` 里也会被排除，这里显式列出来。
+  static bool _isPseudoFileSystem(String type) => const {
+    'tmpfs',
+    'devtmpfs',
+    'squashfs',
+    'overlay',
+    'nsfs',
+    'proc',
+    'sysfs',
+    'cgroup',
+    'cgroup2',
+    'devpts',
+    'mqueue',
+    'hugetlbfs',
+    'debugfs',
+    'tracefs',
+    'securityfs',
+    'pstore',
+    'configfs',
+    'fusectl',
+    'autofs',
+    'binfmt_misc',
+    'rpc_pipefs',
+    'selinuxfs',
+    'efivarfs',
+    'ramfs',
+    'bpf',
+  }.contains(type);
 
   /// 是不是噪音挂载点。
   static bool _isNoiseMount(String mount) {
@@ -551,8 +577,9 @@ class UptimeCollector implements Collector {
 
   @override
   Future<Sample> sample() async {
-    final seconds =
-        double.tryParse(File('/proc/uptime').readAsStringSync().split(' ').first);
+    final seconds = double.tryParse(
+      File('/proc/uptime').readAsStringSync().split(' ').first,
+    );
     return {'seconds': seconds ?? 0};
   }
 }

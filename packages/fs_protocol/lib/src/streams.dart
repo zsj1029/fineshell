@@ -174,8 +174,10 @@ class Streams {
       stream._fail(error);
     }
     _incoming.clear();
+    // 本端开的流：当作被取消，`done` 也要完成——否则等服务它的定时器/
+    // 读循环会一直挂到进程退出。
     for (final stream in [..._outgoing.values]) {
-      stream._closed = true;
+      stream._cancelled();
     }
     _outgoing.clear();
   }

@@ -91,7 +91,11 @@ Future<int> runSelfTest() async {
     );
 
     try {
-      await _until(output, (text) => text.isNotEmpty, timeout: const Duration(seconds: 15));
+      await _until(
+        output,
+        (text) => text.isNotEmpty,
+        timeout: const Duration(seconds: 15),
+      );
       report.check('读到初始输出', true);
     } on TimeoutException catch (error) {
       report.check('读到初始输出', false, '$error');
@@ -125,7 +129,11 @@ Future<int> runSelfTest() async {
     output.clear();
     terminal.write(Uint8List.fromList(utf8.encode('echo CR-ONLY\r')));
     try {
-      await _until(output, (text) => text.contains('CR-ONLY'), timeout: const Duration(seconds: 20));
+      await _until(
+        output,
+        (text) => text.contains('CR-ONLY'),
+        timeout: const Duration(seconds: 20),
+      );
       report.check('只发 CR 即可回车执行', true);
     } on TimeoutException catch (error) {
       report.check('只发 CR 即可回车执行', false, '$error');
@@ -137,7 +145,11 @@ Future<int> runSelfTest() async {
     output.clear();
     terminal.write(Uint8List.fromList(utf8.encode('echo AFTER-RESIZE\r')));
     try {
-      await _until(output, (text) => text.contains('AFTER-RESIZE'), timeout: const Duration(seconds: 20));
+      await _until(
+        output,
+        (text) => text.contains('AFTER-RESIZE'),
+        timeout: const Duration(seconds: 20),
+      );
       report.check('改窗口大小后仍可交互', true);
     } on TimeoutException catch (error) {
       report.check('改窗口大小后仍可交互', false, '$error');
@@ -151,7 +163,9 @@ Future<int> runSelfTest() async {
     try {
       await _until(
         output,
-        (text) => text.contains('^C') || text.contains('Interrupt') ||
+        (text) =>
+            text.contains('^C') ||
+            text.contains('Interrupt') ||
             text.contains('中断'),
         timeout: const Duration(seconds: 10),
       );
@@ -196,9 +210,7 @@ void _checkPlatformConstants(_Report report) {
   if (Platform.isWindows) return;
   try {
     final lib = DynamicLibrary.process();
-    final hasChdir = lib.providesSymbol(
-      'posix_spawn_file_actions_addchdir_np',
-    );
+    final hasChdir = lib.providesSymbol('posix_spawn_file_actions_addchdir_np');
     report.check(
       'posix_spawn_file_actions_addchdir_np',
       true,

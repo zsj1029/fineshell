@@ -10,6 +10,8 @@ import 'dart:typed_data';
 
 import 'package:fs_protocol/fs_protocol.dart';
 
+export 'src/bootstrap.dart';
+
 /// 连上之后的一条远程终端。
 class TerminalSession {
   TerminalSession._({
@@ -53,12 +55,10 @@ class TerminalSession {
     });
   }
 
-  Future<void> resize(int columns, int rows) =>
-      _peer.request(Methods.ptyResize, {
-        'id': id,
-        'columns': columns,
-        'rows': rows,
-      });
+  Future<void> resize(int columns, int rows) => _peer.request(
+    Methods.ptyResize,
+    {'id': id, 'columns': columns, 'rows': rows},
+  );
 
   /// 发信号，默认挂断（关标签时的行为）。
   Future<void> kill([int signal = 1]) =>
@@ -72,9 +72,7 @@ class TerminalSession {
     if (bytes <= 0) return;
     // 失败必须静默：老 agent 不认识 pty.ack（新功能），连接也可能已经
     // 断了。抛出去的 Future 没人接就是未捕获异常，会把进程带崩。
-    _peer
-        .request(Methods.ptyAck, {'id': id, 'bytes': bytes})
-        .ignore();
+    _peer.request(Methods.ptyAck, {'id': id, 'bytes': bytes}).ignore();
   }
 
   /// 重连之后重建：编号不变（远端会话还活着），只换输出与 peer。
@@ -128,8 +126,33 @@ class AgentClient {
   /// 底层通道，重连时用。
   ResumableChannel get channel => _channel;
 
-  /// 把新的传输接上去（重连）。
-  Future<void> reattach(ChannelLink link) => _channel.attach(link);
+  /// 通道永久结束时完成，带回原因（主动关闭、会话没了、计数不一致…）。
+  Future<ChannelEnd> get ended => _channel.ended;
+
+  /// 传输现在是否连着（断线重连期间为 false）。
+  bool get linked => _channel.linked;
+
+  /// 把新的传输接上去（重连），等它完成握手再返回。
+  Future<void> reattach(ChannelLink link) => _channel.attachAndWait(link);
+
+  /// 告诉远端「这个会话不要了」。
+  ///
+  /// 用在应用关闭、切换主机时：守护进程立刻退出（连同 PTY 子进程），
+  /// 不必等宽限期。网络断开时**不要**调它——那正是要保留会话的场景。
+  ///
+  /// 老 agent 不认识这个方法，会回 `unsupported`；连接也可能已经断了。
+  /// 返回是否拿到了对端的答复（诊断与清理兜底用）。
+  Future<bool> endSession() async {
+    if (closed) return false;
+    try {
+      await _peer
+          .request(Methods.sessionEnd)
+          .timeout(const Duration(seconds: 2));
+      return true;
+    } on Object {
+      return false;
+    }
+  }
 
   /// 待开启的终端：编号 → 等退出码的地方。
   final Map<int, Completer<int>> _exits = {};
@@ -176,10 +199,7 @@ class AgentClient {
       capabilities: capabilities,
     );
     final raw = await _peer.request(Methods.hello, request.toJson());
-    final result = negotiate(
-      request,
-      (raw as Map).cast<String, Object?>(),
-    );
+    final result = negotiate(request, (raw as Map).cast<String, Object?>());
     hello = result;
     return result;
   }
@@ -226,12 +246,10 @@ class AgentClient {
       if (pendingAck == 0) return;
       final bytes = pendingAck;
       pendingAck = 0;
-      _peer
-          .request(Methods.ptyAck, {
-            'id': result.sessionId,
-            'bytes': bytes,
-          })
-          .ignore();
+      _peer.request(Methods.ptyAck, {
+        'id': result.sessionId,
+        'bytes': bytes,
+      }).ignore();
     }
 
     // **必须定时确认**，不能只靠「攒够 64 KiB」：
@@ -426,10 +444,7 @@ class AgentClient {
   }
 
   /// 递归遍历，边收边回调。
-  Future<void> walk(
-    String path,
-    void Function(FileEntry entry) onEntry,
-  ) async {
+  Future<void> walk(String path, void Function(FileEntry entry) onEntry) async {
     final raw = await _peer.request(Methods.fsWalk, {'path': path});
     final streamId = ((raw as Map)['streamId'] as num).toInt();
     final stream = _streams.register(streamId, kind: 'walk');
@@ -521,6 +536,21 @@ class AgentClient {
     ];
   }
 
+  /// 网络页：监听端口与已建立的连接（数据来自远端 `ss`）。
+  Future<NetSnapshot> network() async {
+    final raw = await _peer.request(
+      Methods.netListen,
+      const <String, Object?>{},
+    );
+    return NetSnapshot.fromJson((raw as Map).cast<String, Object?>());
+  }
+
+  /// 单个进程的详情（命令行、工作目录、可执行文件、环境变量）。
+  Future<ProcessDetail> processDetail(int pid) async {
+    final raw = await _peer.request(Methods.processDetail, {'pid': pid});
+    return ProcessDetail.fromJson((raw as Map).cast<String, Object?>());
+  }
+
   /// 重连后把一条已知编号的流重新登记到本端。
   ///
   /// 远端会话还活着，所以流的编号依然有效——不重新 `register` 的话，
@@ -563,6 +593,7 @@ class AgentClient {
     _streams.failAll(const RpcClosed());
   }
 }
+
 /// 一个采集器的信息。
 class CollectorInfo {
   const CollectorInfo({
@@ -657,5 +688,140 @@ class ProcessInfo {
     cpu: (json['cpu'] as num?)?.toDouble() ?? 0,
     command: json['command'] as String? ?? '',
     executable: json['path'] as String? ?? '',
+  );
+}
+
+/// 网络页里的一个监听端口。
+class NetListener {
+  const NetListener({
+    required this.address,
+    required this.port,
+    required this.pid,
+    required this.name,
+    required this.connections,
+    required this.remoteAddresses,
+    required this.uploadBytes,
+    required this.downloadBytes,
+  });
+
+  final String address;
+  final int port;
+
+  /// 监听它的进程；看不到（没有权限或内核态）时为 null。
+  final int? pid;
+  final String? name;
+
+  /// 已建立的连接数。
+  final int connections;
+
+  /// 不同远端地址的个数。
+  final int remoteAddresses;
+
+  /// 这个监听下所有连接的累计上传（客户端发来的字节）与下载（发给客户端的字节）。
+  final int uploadBytes;
+  final int downloadBytes;
+
+  factory NetListener.fromJson(Map<String, Object?> json) => NetListener(
+    address: json['address'] as String? ?? '',
+    port: (json['port'] as num?)?.toInt() ?? 0,
+    pid: (json['pid'] as num?)?.toInt(),
+    name: json['name'] as String?,
+    connections: (json['connections'] as num?)?.toInt() ?? 0,
+    remoteAddresses: (json['remoteAddresses'] as num?)?.toInt() ?? 0,
+    uploadBytes: (json['uploadBytes'] as num?)?.toInt() ?? 0,
+    downloadBytes: (json['downloadBytes'] as num?)?.toInt() ?? 0,
+  );
+}
+
+/// 网络页里的一条已建立连接。
+class NetConnection {
+  const NetConnection({
+    required this.localAddress,
+    required this.localPort,
+    required this.remoteAddress,
+    required this.remotePort,
+    required this.pid,
+    required this.name,
+    required this.uploadBytes,
+    required this.downloadBytes,
+  });
+
+  final String localAddress;
+  final int localPort;
+  final String remoteAddress;
+  final int remotePort;
+  final int? pid;
+  final String? name;
+
+  /// 累计上传（客户端发来的字节）与下载（发给客户端的字节）。
+  final int uploadBytes;
+  final int downloadBytes;
+
+  factory NetConnection.fromJson(Map<String, Object?> json) => NetConnection(
+    localAddress: json['localAddress'] as String? ?? '',
+    localPort: (json['localPort'] as num?)?.toInt() ?? 0,
+    remoteAddress: json['remoteAddress'] as String? ?? '',
+    remotePort: (json['remotePort'] as num?)?.toInt() ?? 0,
+    pid: (json['pid'] as num?)?.toInt(),
+    name: json['name'] as String?,
+    uploadBytes: (json['uploadBytes'] as num?)?.toInt() ?? 0,
+    downloadBytes: (json['downloadBytes'] as num?)?.toInt() ?? 0,
+  );
+}
+
+/// `net.listen` 的结果。[unsupported] 非空时（如 Windows）两个列表都是空的。
+class NetSnapshot {
+  const NetSnapshot({
+    required this.listeners,
+    required this.connections,
+    this.unsupported,
+  });
+
+  final List<NetListener> listeners;
+  final List<NetConnection> connections;
+  final String? unsupported;
+
+  factory NetSnapshot.fromJson(Map<String, Object?> json) => NetSnapshot(
+    listeners: [
+      for (final entry in (json['listeners'] as List? ?? const []).cast<Map>())
+        NetListener.fromJson(entry.cast<String, Object?>()),
+    ],
+    connections: [
+      for (final entry
+          in (json['connections'] as List? ?? const []).cast<Map>())
+        NetConnection.fromJson(entry.cast<String, Object?>()),
+    ],
+    unsupported: json['unsupported'] as String?,
+  );
+}
+
+/// `process.detail` 的结果。读不到的字段为 null；[environUnavailable] 表示
+/// 没有权限读环境变量（别人的进程、非 root）。
+class ProcessDetail {
+  const ProcessDetail({
+    required this.pid,
+    required this.cmdline,
+    required this.cwd,
+    required this.exe,
+    required this.environ,
+    required this.environUnavailable,
+  });
+
+  final int pid;
+  final String? cmdline;
+  final String? cwd;
+  final String? exe;
+
+  /// `KEY=VALUE` 列表。
+  final List<String>? environ;
+  final bool environUnavailable;
+
+  factory ProcessDetail.fromJson(Map<String, Object?> json) => ProcessDetail(
+    pid: (json['pid'] as num?)?.toInt() ?? 0,
+    cmdline: json['cmdline'] as String?,
+    cwd: json['cwd'] as String?,
+    exe: json['exe'] as String?,
+    environ: (json['environ'] as List?)?.cast<String>(),
+    environUnavailable: json['environUnavailable'] as bool? ?? false,
   );
 }

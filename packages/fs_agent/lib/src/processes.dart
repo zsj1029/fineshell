@@ -7,19 +7,25 @@
 /// 2937702  root    9.2M    0.3    sshd|sshd: root@pts/0   /usr/sbin/sshd
 /// ```
 ///
-/// 数据来源是 `ps` 命令。为什么不用读 `/proc`：`ps` 已经处理好了
-/// 用户名的数字→名字映射、命令行的截断、以及各发行版字段顺序的差异，
-/// 自己解析 `/proc` 要重复一遍这些事，还容易出错。
+/// 数据直接读 `/proc`（见 procfs.dart），**不调用 `ps`、`getconf`**：
+///   - CPU 时间：`/proc/<pid>/stat` 的 utime+stime，按两次采样的差值算当前占用
+///     （`ps` 的 `%cpu` 是生命周期平均值，不是当前值）；
+///   - 内存：stat 的 rss（页）× 页面大小（`sysconf(_SC_PAGESIZE)`）；
+///   - 用户名：`/proc/<pid>/status` 的 uid，再查 `/etc/passwd`；
+///   - 命令行：`/proc/<pid>/cmdline`；可执行文件：`/proc/<pid>/exe`。
 ///
-/// 一次采样要算 CPU 使用率，而 `ps` 的 `%cpu` 是**进程生命周期内的
-/// 平均值**，不是当前值——FinalShell 显示的是当前值，所以这里按两次
-/// `ps` 的时间差算。
+/// 为了让一次采样不太贵：先只读每个进程的 stat（一次文件读），排序取前
+/// `limit` 个之后，才补读用户名、命令行、可执行文件。
 library;
 
 import 'dart:async';
 import 'dart:io';
 
 import 'package:fs_protocol/fs_protocol.dart';
+
+import 'procfs.dart';
+
+export 'procfs.dart' show parseNulSeparated;
 
 /// 一个进程。
 class ProcessEntry {
@@ -57,146 +63,221 @@ class ProcessEntry {
   };
 }
 
+/// 采样阶段拿到的原始数据：只有排序需要的字段。
+class _RawProcess {
+  const _RawProcess({
+    required this.pid,
+    required this.comm,
+    required this.memory,
+    required this.cpu,
+  });
+
+  final int pid;
+  final String comm;
+  final int memory;
+  final double cpu;
+}
+
 class ProcessService {
-  ProcessService({this.maxEntries = 300});
+  ProcessService({this.maxEntries = 300, ProcFs? fs}) : fs = fs ?? ProcFs();
 
   /// 返回多少行。FinalShell 的分页能看更多，但一次推太多没意义。
   final int maxEntries;
+
+  /// `/proc` 的入口（测试时可以指到临时目录）。
+  final ProcFs fs;
 
   /// 上一次采样：pid → (utime+stime)。
   Map<int, int>? _previousTicks;
   DateTime? _previousAt;
 
-  /// 系统的时钟频率（`getconf CLK_TCK`，通常 100）。
+  /// 每秒的时钟滴答数（`sysconf(_SC_CLK_TCK)`，通常 100）。
   int? _clockTicks;
 
+  /// 一页的字节数（`sysconf(_SC_PAGESIZE)`，通常 4096）。
+  int? _pageSize;
+
   Future<Object?> list(Object? params, RpcCall call) async {
-    final map = params is Map ? params.cast<String, Object?>() : const <String, Object?>{};
+    final map = params is Map
+        ? params.cast<String, Object?>()
+        : const <String, Object?>{};
     final sort = (map['sort'] as String?) ?? 'mem';
     final limit = (map['limit'] as num?)?.toInt() ?? maxEntries;
 
     if (Platform.isWindows) {
-      // Windows 上 ps 不在；进程表用 tasklist 或直接不提供。
       return {'processes': const [], 'unsupported': 'Windows 上暂不支持进程表'};
     }
 
-    final entries = await _read();
+    final samples = _sample();
+    return {
+      'processes': [
+        for (final entry in _rank(samples, sort: sort, limit: limit))
+          entry.toJson(),
+      ],
+    };
+  }
+
+  /// 读一次进程表（已排序、已补全字段）。与协议解耦，便于测试。
+  List<ProcessEntry> read({String sort = 'mem', int limit = 300}) =>
+      _rank(_sample(), sort: sort, limit: limit);
+
+  /// 排序、截断，再补上显示用的字段。
+  List<ProcessEntry> _rank(
+    List<_RawProcess> samples, {
+    required String sort,
+    required int limit,
+  }) {
     // 按 CPU 排时，占用相同的再按内存排——否则第一次采样（CPU 全是 0）
     // 会把一堆内核线程排在前面，看起来像「进程表坏了」。
-    entries.sort((a, b) {
+    samples.sort((a, b) {
       if (sort == 'cpu') {
         final byCpu = b.cpu.compareTo(a.cpu);
         if (byCpu != 0) return byCpu;
       }
       return b.memory.compareTo(a.memory);
     });
-    return {
-      'processes': [
-        for (final entry in entries.take(limit)) entry.toJson(),
-      ],
-    };
+    final users = _users();
+    return [for (final raw in samples.take(limit)) _decorate(raw, users)];
   }
 
-  Future<List<ProcessEntry>> _read() async {
+  /// 读所有进程的 stat，算出内存与当前 CPU 占用。
+  List<_RawProcess> _sample() {
     final now = DateTime.now();
-    // `-o` 指定字段，避免解析标题行；`--no-headers` 去掉表头。
-    // 字段分隔用不可见字符，防止命令行里本来就有空格。
-    final result = await Process.run('ps', [
-      '-eo',
-      'pid=,user=,rss=,time=,comm=,args=',
-    ]);
-    if (result.exitCode != 0) return const [];
+    final pageSize = _pageSize ??= Libc.pageSize();
 
-    final ticksPerSecond = _clockTicks ??= await _readClockTicks();
     final ticks = <int, int>{};
-    final raw = <(int, String, int, int, String, String)>[];
-
-    for (final line in (result.stdout as String).split('\n')) {
-      if (line.trim().isEmpty) continue;
-      // `ps` 的输出前导有空格，split 后要过滤空段。
-      final parts = line.trim().split(RegExp(r'\s+'));
-      if (parts.length < 5) continue;
-      final pid = int.tryParse(parts[0]);
-      if (pid == null) continue;
-      final user = parts[1];
-      final rssKb = int.tryParse(parts[2]) ?? 0;
-      // time 形如 `1-02:03:04` / `02:03:04` / `03:04`。
-      final cpuTicks = _parseCpuTime(parts[3]) * ticksPerSecond;
-      final comm = parts[4];
-      final args = parts.length > 5 ? parts.sublist(5).join(' ') : comm;
-
-      ticks[pid] = cpuTicks;
-      raw.add((pid, user, rssKb * 1024, cpuTicks, comm, args));
+    final raw = <(int, String, int, int)>[];
+    for (final pid in fs.listPids()) {
+      final stat = fs.stat(pid);
+      if (stat == null) continue; // 采样时刚好退出
+      ticks[pid] = stat.cpuTicks;
+      raw.add((pid, stat.comm, stat.rssPages * pageSize, stat.cpuTicks));
     }
 
-    // 算两次采样之间的 CPU 占用。
     final previous = _previousTicks;
     final elapsed = _previousAt == null
         ? 0.0
         : now.difference(_previousAt!).inMilliseconds / 1000.0;
+    final clockTicks = _clockTicks ??= Libc.clockTicks();
     _previousTicks = ticks;
     _previousAt = now;
 
     return [
-      for (final (pid, user, memory, cpuTicks, comm, args) in raw)
-        ProcessEntry(
+      for (final (pid, comm, memory, cpuTicks) in raw)
+        _RawProcess(
           pid: pid,
-          user: user,
+          comm: comm,
           memory: memory,
-          cpu: _cpuPercent(
-            previous?[pid],
-            cpuTicks,
-            elapsed,
-          ),
-          // FinalShell 的写法：`名称|命令行`。
-          command: args == comm ? comm : '$comm|$args',
-          executable: args.split(' ').first,
+          cpu: _cpuPercent(previous?[pid], cpuTicks, elapsed, clockTicks),
         ),
     ];
   }
 
-  /// 两次采样之间的 CPU 百分比。
+  /// uid → 用户名。
+  Map<int, String> _users() {
+    try {
+      return parsePasswd(File('/etc/passwd').readAsStringSync());
+    } on Object {
+      return const {};
+    }
+  }
+
+  /// 补上显示用的字段：用户名、`名称|命令行`、可执行文件。
+  ProcessEntry _decorate(_RawProcess raw, Map<int, String> users) {
+    final uid = fs.uid(raw.pid);
+    final args = fs.cmdline(raw.pid).join(' ');
+    return ProcessEntry(
+      pid: raw.pid,
+      user: uid == null ? '?' : (users[uid] ?? '$uid'),
+      memory: raw.memory,
+      cpu: raw.cpu,
+      command: args.isEmpty
+          ? raw.comm
+          : (args == raw.comm ? raw.comm : '${raw.comm}|$args'),
+      executable: _executable(raw.pid, args, raw.comm),
+    );
+  }
+
+  /// `/proc/<pid>/exe` 的链接目标；读不到时退到命令行第一个词。
+  String _executable(int pid, String args, String comm) {
+    var path = fs.exe(pid);
+    // 可执行文件被替换后，内核会在目标后面加 " (deleted)"。
+    if (path != null && path.endsWith(' (deleted)')) {
+      path = path.substring(0, path.length - ' (deleted)'.length);
+    }
+    if (path != null && path.isNotEmpty) return path;
+    if (args.isNotEmpty) return args.split(' ').first;
+    return comm;
+  }
+
+  /// 两次采样之间的 CPU 百分比（单核口径：占满一个核是 100）。
   ///
-  /// `ps` 自带的 `%cpu` 是**生命周期平均值**——一个跑了三天的进程即使
-  /// 现在 100%，也会显示成很低的值。这是 FinalShell 进程表里能看到实时
-  /// 占用的原因，也是必须自己算的原因。
-  static double _cpuPercent(int? previousTicks, int nowTicks, double seconds) {
-    if (previousTicks == null || seconds <= 0) return 0;
+  /// 时钟滴答除以 CLK_TCK 才是秒；不除以它，结果会差 10 倍（CLK_TCK 通常 100）。
+  static double _cpuPercent(
+    int? previousTicks,
+    int nowTicks,
+    double seconds,
+    int clockTicks,
+  ) {
+    if (previousTicks == null || seconds <= 0 || clockTicks <= 0) return 0;
     final delta = nowTicks - previousTicks;
     if (delta <= 0) return 0;
-    // 单核百分比：这段 CPU 时间占经过时间的比例。
-    return (delta / (seconds * 1000)) * 100;
-  }
-
-  /// `ps` 的 time 字段 → 秒。
-  static int _parseCpuTime(String value) {
-    var days = 0;
-    var rest = value;
-    final dash = rest.indexOf('-');
-    if (dash > 0) {
-      days = int.tryParse(rest.substring(0, dash)) ?? 0;
-      rest = rest.substring(dash + 1);
-    }
-    final parts = rest.split(':').map((p) => int.tryParse(p) ?? 0).toList();
-    if (parts.length == 3) {
-      return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2];
-    }
-    if (parts.length == 2) {
-      return days * 86400 + parts[0] * 60 + parts[1];
-    }
-    return days * 86400;
-  }
-
-  static Future<int> _readClockTicks() async {
-    try {
-      final result = await Process.run('getconf', ['CLK_TCK']);
-      return int.tryParse((result.stdout as String).trim()) ?? 100;
-    } on Object {
-      return 100;
-    }
+    return (delta / clockTicks) / seconds * 100;
   }
 
   Map<String, RpcHandler> handlers() => {
     Methods.processList: list,
+    Methods.processDetail: detail,
   };
+
+  /// 单个进程的详情：`{pid}` → `{pid, cmdline, cwd, exe, environ, environUnavailable}`。
+  ///
+  /// 直接读 `/proc/<pid>/`。环境变量只能读自己或（root 时）任何进程的；读不到时
+  /// 返回 `environUnavailable: true`，而不是报错，让界面照样显示其余字段。
+  Future<Object?> detail(Object? params, RpcCall call) async {
+    final map = params is Map
+        ? params.cast<String, Object?>()
+        : const <String, Object?>{};
+    final pid = (map['pid'] as num?)?.toInt();
+    if (pid == null || pid <= 0) {
+      throw const RpcError(RpcError.invalidParams, 'process.detail 需要正整数 pid');
+    }
+    if (Platform.isWindows) {
+      return {'pid': pid, 'unsupported': 'Windows 上暂不支持进程详情'};
+    }
+    final base = '${fs.root}/$pid';
+    if (!Directory(base).existsSync()) {
+      throw RpcError(
+        RpcError.applicationError,
+        '进程 $pid 不存在',
+        data: {'type': 'ProcessNotFound'},
+      );
+    }
+    final cmdline = fs.cmdline(pid);
+    final environBytes = _readBytes('$base/environ');
+    return {
+      'pid': pid,
+      'cmdline': cmdline.isEmpty ? null : cmdline.join(' '),
+      'cwd': _linkTarget('$base/cwd'),
+      'exe': _linkTarget('$base/exe'),
+      'environ': environBytes == null ? null : parseNulSeparated(environBytes),
+      'environUnavailable': environBytes == null,
+    };
+  }
+
+  static List<int>? _readBytes(String path) {
+    try {
+      return File(path).readAsBytesSync();
+    } on Object {
+      return null;
+    }
+  }
+
+  static String? _linkTarget(String path) {
+    try {
+      return Link(path).targetSync();
+    } on Object {
+      return null;
+    }
+  }
 }

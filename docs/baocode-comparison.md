@@ -24,6 +24,7 @@
 | 15 | 进程表 | **无** | 自行设计 |
 | 16 | 主机管理 | 有 | 移植思路 |
 | 17 | 界面 / 终端交互 | 有（GPL 区） | **未复用** |
+| 18 | Agent 部署（自动上传） | 有（`bootstrapCommand`） | 移植探测/上传脚本，去掉 sftp/WSL/Windows |
 
 ---
 
@@ -64,11 +65,18 @@
 | 差异 | BaoCode | 这里 | 为什么 |
 |---|---|---|---|
 | Windows | WMI `Win32_Process.Create` 脱离 sshd + 回环 TCP + 口令 | **不支持**，降级为一次性模式并打日志 | 目标里跳板机不做，Windows 守护进程同样后补。现在 Windows 能用，只是断线丢会话 |
-| 会话 id | 客户端生成 | 同，且**存进主机配置** | 关掉应用再打开要能接回同一个会话 |
+| 会话 id 的生命周期 | 每次连接新生成，不跨应用重启 | **同 BaoCode**（原先存进主机配置，已改掉） | 新 `AgentClient` 的通道计数从 0 开始，旧守护进程的计数不是 0：重开应用复用旧 id 必然判 `mismatch`，第一次连接失败、旧会话被结束，第二次才新建成功 |
+| 重连 | `--resume`：没有会话就回 `FS-GONE` | **同**，且 `_hasDaemon` 不再写死 false | 没有可接的会话时必须如实告诉客户端；悄悄新起一个同 id 的守护进程会让计数对不上 |
+| 主动结束 | 无（只靠宽限期） | 加 `session.end` | 关应用/切主机时立刻结束远端会话和 PTY 子进程，不用等宽限期 |
+| 应用强杀后的遗留 daemon | 只靠宽限期 | 主机配置存 `lastSessionId`（只用于清理），下次连接先 `pkill --daemon <旧 id>` | 应用被终端/Task Manager 杀掉时 `session.end` 送不到；没有兜底会越积越多 |
+| 断线期间的生产者 | 指标持续推送、大文件持续读 | 指标跳过本轮、文件读暂停 | 数据只会堆进未确认队列；指标不需要补历史，文件等重连再读。`maxUnlinked` 同时从 128 MiB 降到 32 MiB |
+| 重连等待 | `Future.any([linked, gone])` | 通道加 `attachAndWait`，握手完成才返回 | 原来 `await channel.attach()` 等的是链路**消失**，健康连接会一直等到超时，然后被当成失败反复重拨 |
 
 **修掉的 BaoCode 侧问题**：`runDaemon` 的 `serve` 回调里又 new 了一个 `ResumableChannel`（它已经把 `channel.messages` / `channel.send` 传进来了）。消息进死队列：守护进程起来了、socket 也在、日志显示「已连接」，但握手永远不完成。
 
 **客户端侧的关键约束**：重连**必须复用同一条 `AgentClient`**，只 `reattach` 新传输。新建会让通道计数从 0 开始，与服务端对不上，被判 `mismatch`。
+
+**踩过的坑（会话 id 持久化）**：应用曾把会话 id 存进主机配置，重开应用时用它重连。新 `AgentClient` 的计数从 0 开始，旧守护进程那条通道已经收过 N 条；双方交换 `H0` / `HN` 后都判 `mismatch`，守护进程按「不是同一个会话」结束并删 socket。第一次连接失败，第二次（socket 没了）才新建成功——表现为「重开程序后第一次或多次连接失败」。现在改为**每次应用启动新会话**：关应用时主动 `session.end`，崩溃留下的旧守护进程按宽限期结束；新应用用新 id，不会互相干扰，也不需要跨进程恢复通道计数。
 
 ---
 
@@ -214,10 +222,14 @@
 |---|---|---|
 | CPU | **两次采样差值** | 单次读 `/proc/stat` 只是开机以来累计值——拿它当使用率是这类面板最常见的错误 |
 | 网络 | 差值 + **按网卡分别报** | FinalShell 就是每块网卡一条线（它的配置里有 `select_net_interface`） |
-| 磁盘 | `df -x squashfs -x overlay` + 挂载点前缀过滤 | 实测一台跑 Docker 的机器刷出十几个 `/snap/*`、`/var/lib/docker/*`，全 100%，把真实分区淹没 |
+| 磁盘 | `/proc/self/mounts` + `statvfs(2)`（ffi），**不调用 `df`** | 实测一台跑 Docker 的机器刷出十几个 `/snap/*`、`/var/lib/docker/*`，全 100%，把真实分区淹没。过滤伪文件系统（tmpfs、overlay、bpf 等）与这些挂载点前缀，同一设备只报一次；百分比口径与 `df` 一致（向上取整），已在真机上逐项对过（`/` 85%、`/boot/efi` 2%） |
 | 降级 | 采集器不可用时说明**原因** | 「需要 root」比空白有用 |
 
 **没有历史**：按用户要求只做实时，不做环形缓冲。
+
+**所有列都能点表头排序**：进程表（PID / 用户 / 内存 / CPU / 名称|命令行 / 位置）、磁盘表（路径 / 可用大小）、网络页两张表（监听、连接）。同一列再点一次切换升降序。进程表按内存/CPU 由 agent 排序（快照只取前 N 条）；按其它列时多取到 1000 条再在本地排。
+
+**列宽可拖拽**：进程表的 PID / 用户 / 内存 / CPU / 位置 五列，拖表头右侧的分隔线调整；「名称|命令行」自适应剩余宽度。列宽目前只保存在页面状态里，重启应用会回到默认值。
 
 ---
 
@@ -225,13 +237,23 @@
 
 **对应**：**没有**
 
-**自行设计**：走 `ps -eo pid=,user=,rss=,time=,comm=,args=`。
+**自行设计**：直接读 `/proc`（`packages/fs_agent/lib/src/procfs.dart` + `processes.dart`），**不调用 `ps`、`getconf`**：
 
-**关键决策**：`ps` 自带的 `%cpu` 是**进程生命周期平均值**——一个跑了三天的进程即使现在 100%，也显示成很低的值。所以自己按两次采样的 CPU 时间差算当前占用。
+| 字段 | 来源 |
+|---|---|
+| CPU 时间 | `/proc/<pid>/stat` 的 utime+stime；除以 `sysconf(_SC_CLK_TCK)` 才是秒 |
+| 内存 | stat 的 rss（页）× `sysconf(_SC_PAGESIZE)` |
+| 用户名 | `/proc/<pid>/status` 的 uid → `/etc/passwd` |
+| 名称 / 命令行 | stat 的 comm + `/proc/<pid>/cmdline`（NUL 分隔） |
+| 可执行文件 | `/proc/<pid>/exe` 链接目标（去掉 ` (deleted)` 后缀） |
+
+先只读每个进程的 stat（一次文件读）排序，取前 `limit` 个之后才补读用户名与命令行——进程多的机器上，这样比全量读省几倍。
+
+**关键决策**：`ps` 自带的 `%cpu` 是**进程生命周期平均值**——一个跑了三天的进程即使现在 100%，也显示成很低的值。所以自己按两次采样的 CPU 时间差算当前占用。`ps` 的写法也一样要注意：时钟滴答不除以 CLK_TCK 会差 10 倍。
 
 **另一个**：按 CPU 排时占用相同则按内存排，否则第一次采样（CPU 全 0）会把一堆内核线程排前面，看起来像「进程表坏了」。
 
-**验证**：与 FinalShell 截图逐行对得上（`python3 6.2G`、`gnome-shell 179.7M`）。
+**验证**：与 FinalShell 截图逐行对得上（`python3 6.2G`、`gnome-shell 179.7M`）；改读 `/proc` 后在真机上经协议验证（用户名、命令行、可执行文件、内存都正确）。
 
 ---
 
@@ -243,7 +265,9 @@
 
 **不同选择**：
 - 分组按**首次出现顺序**排——按码点排中文会得到「生产」在「测试」之后这种莫名其妙的结果；
-- 会话 id **持久化到主机配置**，关掉应用再打开能接回会话。
+- **不持久化会话 id**。每次应用启动都是新会话；跨应用重开不复用旧通道（原因见第 3 节「踩过的坑」）。
+- 密码/口令问答移植 BaoCode 的 askpass 脚本 + 轮询（见 `app/lib/session/ssh_askpass.dart`）；多一个**会话级答案缓存**：重连时同一个 `password:` 不再弹窗，答案被拒（`SshPrompt.retry`）才重问。否则网络抖动一次就弹一次密码框。
+- 登录方式**真正落到 ssh 参数**：跟随 ssh 配置时不额外限制；密码模式 `PreferredAuthentications=password,keyboard-interactive` + `PubkeyAuthentication=no`；私钥模式 `PreferredAuthentications=publickey` + `IdentitiesOnly=yes`。之前下拉框只改表单、不改连接，选“密码”也可能悄悄用密钥登录。
 
 ---
 
@@ -264,6 +288,52 @@
 **自己犯过的错**：选区方向一开始按拖动方向翻转算，从下往上拖会得到「从中间到行尾」。测试暴露后才改对——反直觉但与 xterm.js / VS Code 一致，用户从别的终端过来手感才不会错位。
 
 ---
+
+## 18. Agent 部署（自动上传）
+
+**对应**：`bao_remote/lib/src/client/ssh_launcher.dart` 的 `bootstrapCommand` / `_BootstrapStream`（MIT，见 VENDOR.md）
+
+**复用**：同一条 ssh 上完成「探测平台 → 缺就上传 → `exec` 会话桥」；上传走 stdin（不依赖 scp），长度前缀 + `head -c` 精确切出二进制，之后剩下的字节原样交给协议层；`FS-*` 行之外的 motd/.bashrc 杂音直接忽略。
+
+**不同选择**：
+
+| 差异 | BaoCode | 这里 | 为什么 |
+|---|---|---|---|
+| 路径 | `~/.baocode-server/<version>/` | `~/.finalshell/agent/<version>/fs-agent`（相对家目录） | 用相对路径，避开 `$HOME` 的引号与登录 shell 差异；版本进目录，换版本就是换路径 |
+| 标记前缀 | `BAOCODE-*` | `FS-*` | 不混用两套工具的输出 |
+| 平台 | Linux/macOS/Windows，含 sftp 上传与 WSL | 只做 POSIX（Linux/macOS），Windows 远端暂不支持 | 当前目标是 Linux 服务器；Windows 远端的守护进程本来也降级为一次性模式 |
+| 上传方式 | `head -c` 优先，缺失时退回第二次 ssh + sftp/`cat` | 只走 `head -c` | 目标发行版都有；缺了给出明确错误，不做三条连接的回退 |
+| 会话命令 | 每次都带 `--session` | 首次带 `--session`，重连带 `--session --resume` | 重连时没有旧会话必须回 `FS-GONE`，不能悄悄新起 |
+| 二进制来源 | 应用内按平台打包 | 同；开发时回退到仓库 `build/fs-agent-<platform>` | 打包用资源，调试不用每次收集 |
+
+**应用侧**：`AgentBinaries` 接口在 `fs_client`，Flutter 实现读 `assets/agent/fs-agent-<platform>`；`app/tool/collect_agents.dart` 从 `build/` 收集。`agentPath` 不再让用户填——首次连接自动上传，之后按版本目录直接执行。
+
+---
+
+## 19. 界面组件与命令栏（2026-11-28）
+
+**授权**：作者已确认 BaoCode 全部代码可用（见 `VENDOR.md`）。本节开始首次从 `lib/` 应用本体移植。
+
+| 项 | BaoCode | 本仓库 | 原因 |
+|---|---|---|---|
+| 按钮 | `lib/ide/ide_button.dart`（VS Code 文本按钮） | **移植**到 `app/lib/ui/`，只改 import 与 material 来源 | 用户要求 UI 组件用 BaoCode 的 |
+| 图标 | `lib/theme/codicons.dart` + codicon 字体 | **移植**，字体随 `app/assets/codicons/` 打包 | 同上 |
+| 颜色 | `lib/theme/workbench_theme.dart`：主题服务，依赖 `bao_editor`（monaco、textmate） | **不移植主题服务**。`theme_colors.dart` 只读一张颜色表，表是 BaoCode 的 Bao Dark 初始色（`theme_initial_colors.dart`） | monaco 体量大，本应用只需要颜色键；**暂不做主题切换**，浅色表待需要时再接 |
+| 缺失颜色键 | 回退到颜色注册表的默认值 | 缺失时按 `theme_colors.dart` 的 `_fallbacks` 表退回另一个键（可带透明度）；再没有才是全透明 | 没有注册表。深色表缺了界面用到的键（如 `list.activeSelection*` 只在浅色表里），全透明会导致**选中行整行消失**——真机上踩过，现在由 `app/test/theme_colors_test.dart` 守住 |
+| 悬停提示 | `lib/ide/ide_hover.dart` | **移植** | 按钮的下拉提示用 |
+| 旋转图标 | `lib/ide/ide_spinning.dart` + `lib/base/step_clock.dart` | **移植**，依赖 `clock` 包 | 同上 |
+| 命令输入 | `lib/ide/terminal/` 的命令检测（shell integration，依赖 OSC 133 标记） | **自写**：一个输入框，回车送一整行（末尾带 `\r`），↑↓ 翻本次连接的历史，Esc 回到终端 | 远端 shell 不一定有 shell integration；输入框与历史不依赖远端配合，但**不做补全与 Tab** |
+| 标签条 / 状态栏配色 | `lib/workspace/islands.dart`、`window_header/` 等（VS Code 工作台） | **只取颜色键**：`tab.*`、`editorGroupHeader.*`、`statusBar.*`、`sideBar.*`，经 `theme_colors.dart` 读取 | 布局是 FinalShell 的（标签条 + 模式切换 + 状态栏），不照搬 BaoCode 的工作台布局 |
+| 同步输入 | 无（BaoCode 没有这个功能） | **自写**：`session/input_fanout.dart` 的 `fanOutInput`；同步开启时，任一终端的输入（键盘、粘贴、命令栏）发给会话的全部终端 | 对标 FinalShell 的「同步状态」。作用域按**会话**（同一台主机的多个终端），不跨主机；默认关闭，状态栏显示「同步输入中」 |
+| 快捷命令 | 无 | **自写**：`commands/quick_command.dart`（存储，结构与 `HostStore` 一致：原子写、损坏隔离）+ `commands/command_panel.dart`（「命令」模式） | 对标 FinalShell 的「命令」页。运行时发到当前终端并切回终端；经同步输入扇出 |
+| 主机搜索 | 无 | **自写**：`hosts/host_list_panel.dart` 的 `filterHostGroups`（名称、地址、用户名、组名，不区分大小写） | 对标 FinalShell 连接管理器的搜索。未做「显示已删除」（回收站），那需要主机的软删除，单独做 |
+| 主机表单 | `lib/remote/ssh_server_form.dart`（VS Code 风格的输入框与按钮） | **重写但照样式**：`hosts/host_form.dart` + `ui/compact_field.dart`（4px 圆角、13px 文字、`input.*` 颜色），替换掉 Material 的 `AlertDialog` | 用户明确要求表单不要用 Material 默认样式（又大又丑） |
+| 密码保存 | `lib/remote/ssh_passwords.dart` + `lib/models/secret_store*.dart`（系统钥匙串） | **移植思路**：`security/secret_store.dart`（Windows DPAPI 密文文件 / macOS `security` / Linux `secret-tool`）+ `security/windows_dpapi.dart`（ffi 直接调 crypt32）。密码不进 `hosts.json`；表单与密码弹窗都有「保存密码」勾选；保存的密码被 ssh 拒绝时自动删除并改问用户 | 移植时去掉了 BaoCode 的**明文文件回退**：没有钥匙环就拒绝保存并说明原因，不退化成明文 |
+| 右键菜单 | `lib/ide/ide_menu.dart`（VS Code 自定义菜单） | **按尺寸重写**：`ui/ide_menu.dart`（13px 字、24px 行高、8px 圆角、`menu.*` 颜色、贴边翻转），用于终端右键与主机列表 | Material 的 `PopupMenu` 又高又空，用户明确要求换掉 |
+| 终端滚动条 | BaoCode 的聊天缩略图（`chat/widgets/chat_minimap.dart`，2400 行） | **按它的结构与参数移植**到 `terminal/terminal_minimap.dart`：行取样（布局高 × `_scale 0.14`）→ 256px 瓦片缓存图片（`toImageSync`，最多 24 张，LRU）→ 视口「玻璃」与视口外压暗 → 命令黄条（`_userMark 3px`）画在最上层 → 指针吸附 `_snapReach 26px` 内的黄条，预览显示该命令上下各 10 行 | 终端一行是等高文本，没有聊天的气泡/代码块/动画玻璃；回滚很长时缩略图跟随视口平移（和它一样是窗口而不是全量压缩），裁剪旧行后瓦片靠行数变化失效重画 |
+| 网络页 | 无（BaoCode 没有监听端口页） | **自写**：agent `packages/fs_agent/lib/src/network.dart` + `sockdiag.dart`。TCP 表用 netlink `sock_diag`（`ss` 底下用的同一个接口）直接读，`dart:ffi` 调 `socket/send/recv`；属主进程遍历 `/proc/<pid>/fd` 反查 `socket:[inode]`，进程名读 `/proc/<pid>/comm`。**不调用 `ss` 等外部命令**；协议方法 `net.listen`；应用 `app/lib/network/network_panel.dart`，每 3 秒刷新 | 对标 FinalShell 的「网络」页。**只给监听解析属主**（连接明细本来就没有进程列，FinalShell 也没有），并且**不做定时重扫**：监听 socket 的 inode 稳定，进程重启必然换 inode，所以缓存一次即可，稳态下不再扫 `/proc`。这一点是实测出来的：早先每轮刷新都因为「有缺项」全量扫一遍 `/proc/<pid>/fd`，守护进程内存从 7 MB 涨到 **110 MB 且不回落**；改完后 120 次每秒轮询稳定在 ~18 MB（见 `packages/fs_client/tool/daemon_mem_probe.dart`）。每连接与每个监听的**上传/下载字节数**来自 `tcp_info`：`bytes_received` 为上传（客户端发来的），`bytes_sent` 为下载，已用 `ss -tin` 逐条核对。IP 归属地**只到国家级**：`app/lib/geo/`（纯 Dart 的 MMDB 读取器 `mmdb_reader.dart` + `geo_locator.dart`）查 `assets/geoip/geoip.metadb`（MetaCubeX / mihomo 的库，`database_type` 为 `Meta-geoip0`）。这个库**没有省、市与运营商**，所以不会显示「上海市 中国联通」那样的详细信息；要详细的，需要另外的库（如 ip2region、纯真 qqwry）|
+| 进程详情 | 无 | **自写**：agent `process.detail`，直接读 `/proc/<pid>/`（命令行、工作目录、可执行文件、环境变量）；应用 `app/lib/monitor/process_detail_panel.dart`，点进程表一行后在表下方展开 | 对标 FinalShell 进程页底部的详情。`ps` 没有工作目录与环境变量，所以直接读 `/proc`。读不到环境变量（非所有者、非 root）时说明原因，不报错 |
+| agent 版本号 | — | `0.2.0` → `0.3.0` | 远端路径按版本分目录（`~/.finalshell/agent/<version>/`），只有升版本才会重新上传新 agent；不升的话，远端会继续跑旧的、没有新方法的 agent |
 
 ## 验证汇总
 

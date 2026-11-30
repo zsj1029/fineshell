@@ -54,7 +54,7 @@ class DemoApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
-    title: 'FinalShell 渲染演示',
+    title: 'fineshell 渲染演示',
     debugShowCheckedModeBanner: false,
     theme: ThemeData(brightness: Brightness.dark, useMaterial3: true),
     home: const DemoPage(),

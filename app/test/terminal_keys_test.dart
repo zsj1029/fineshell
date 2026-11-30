@@ -8,7 +8,7 @@
 /// 它按 `keyCode` 分派，不依赖 character。
 library;
 
-import 'package:finalshell/terminal/terminal_keys.dart';
+import 'package:fineshell/terminal/terminal_keys.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -40,10 +40,7 @@ PhysicalKeyboardKey _physicalOf(LogicalKeyboardKey key) => switch (key) {
   _ => PhysicalKeyboardKey.keyA,
 };
 
-KeyEvent _key(
-  LogicalKeyboardKey logical, {
-  String? character,
-}) => KeyDownEvent(
+KeyEvent _key(LogicalKeyboardKey logical, {String? character}) => KeyDownEvent(
   physicalKey: _physicalOf(logical),
   logicalKey: logical,
   character: character,
@@ -158,29 +155,19 @@ void main() {
         // shell 里 Ctrl+Left 跳一个词，编码带 `;5`。
         final left = translateKey(_key(LogicalKeyboardKey.arrowLeft));
         expect(left, isNotNull);
-        expect(
-          left,
-          contains(';5'),
-          reason: 'Ctrl+Left 应该带修饰符参数，实际是 $left',
-        );
+        expect(left, contains(';5'), reason: 'Ctrl+Left 应该带修饰符参数，实际是 $left');
       });
     });
   });
 
   group('普通字符', () {
     test('ASCII 可打印字符原样发出', () {
-      expect(
-        translateKey(_key(LogicalKeyboardKey.keyA, character: 'a')),
-        'a',
-      );
+      expect(translateKey(_key(LogicalKeyboardKey.keyA, character: 'a')), 'a');
       expect(
         translateKey(_key(LogicalKeyboardKey.digit1, character: '1')),
         '1',
       );
-      expect(
-        translateKey(_key(LogicalKeyboardKey.space, character: ' ')),
-        ' ',
-      );
+      expect(translateKey(_key(LogicalKeyboardKey.space, character: ' ')), ' ');
     });
 
     test('isPlainCharacter 只认 ASCII', () {
