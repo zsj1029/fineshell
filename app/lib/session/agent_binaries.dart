@@ -17,7 +17,7 @@ class AssetAgentBinaries implements AgentBinaries {
 
   /// 必须和 `packages/fs_agent/bin/agent.dart` 的 `_version` 一致：
   /// 远端路径按它分目录，版本变了才会重新上传。
-  static const agentVersion = '0.3.9';
+  static const agentVersion = '0.4.5';
 
   @override
   final String version;

@@ -307,16 +307,21 @@ class _MonitorPageState extends State<MonitorPage> {
       }
     }
 
-    // 磁盘：`df` 的可用/总量在采集器里只有百分比，这里换算不出总量，
-    // 所以额外调一次 exec 拿精确值（FinalShell 显示「可用/大小」）。
+    // 磁盘：采集器已过滤伪文件系统，并给出百分比 + 真实容量
+    // （`used_` / `avail_` / `size_`，字节）。这里组合成「可用/大小」。
     if (row['disk.usage'] case final Map disk) {
+      final entries = disk.map((k, v) => MapEntry(k.toString(), v));
       _disks = [
-        for (final entry in disk.entries)
-          (
-            entry.key.toString().replaceFirst('used_', ''),
-            (entry.value as num).toDouble(),
-            '', // 详情由 _refreshDiskDetail 填
-          ),
+        for (final entry in entries.entries)
+          if (entry.key.startsWith('used_'))
+            (
+              entry.key.substring('used_'.length),
+              (entry.value as num).toDouble(),
+              _diskDetail(
+                entries['avail_${entry.key.substring('used_'.length)}'],
+                entries['size_${entry.key.substring('used_'.length)}'],
+              ),
+            ),
       ];
     }
 
@@ -413,6 +418,28 @@ class _MonitorPageState extends State<MonitorPage> {
         ],
       ),
     );
+  }
+
+  /// 「可用/大小」的文字；拿不到容量时退回空（界面显示百分比）。
+  static String _diskDetail(Object? avail, Object? size) {
+    if (avail is! num || size is! num) return '';
+    return '${_bytes(avail.toInt())}/${_bytes(size.toInt())}';
+  }
+
+  /// 字节 → `460M` / `17.3G` 这样的短写法（和 `df -h` 的观感一致）。
+  static String _bytes(int bytes) {
+    if (bytes <= 0) return '0';
+    const units = ['B', 'K', 'M', 'G', 'T'];
+    var value = bytes.toDouble();
+    var unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit++;
+    }
+    final text = value >= 10 || value == value.roundToDouble()
+        ? value.toStringAsFixed(0)
+        : value.toStringAsFixed(1);
+    return '$text${units[unit]}';
   }
 }
 
@@ -700,7 +727,7 @@ class _SidePanel extends StatelessWidget {
                     ],
                   ),
                   const Divider(height: 5),
-                  for (final (mount, percent, detail) in disks.take(8))
+                  for (final (mount, percent, detail) in disks)
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 1),
                       child: Row(
@@ -1024,6 +1051,10 @@ class _ProcessTable extends StatelessWidget {
               ),
               _ResizableHeaderCell(
                 width: _widthOf(ProcessColumn.path),
+                // 最后一列：只有左边那条拖拽条（与「名称|命令行」之间的缝）。
+                // 右边是窗口边缘，没有下一列，不该再画一条。
+                resizeOnLeft: true,
+                resizeOnRight: false,
                 onResize: (delta) => onColumnResized(ProcessColumn.path, delta),
                 child: _HeaderCell(
                   '位置',
@@ -1099,8 +1130,10 @@ class _ProcessTable extends StatelessWidget {
                       ),
                       SizedBox(
                         width: _widthOf(ProcessColumn.path),
+                        // 只留左 8：表头这一格左边是拖拽条（8px），右边
+                        // 直接贴窗口边（最后一列），没有右下留白。
                         child: Padding(
-                          padding: const EdgeInsets.only(right: 8),
+                          padding: const EdgeInsets.only(left: 8, right: 4),
                           child: Text(
                             process.executable,
                             style: TextStyle(
@@ -1332,12 +1365,18 @@ String formatUptime(int seconds) {
   return '$minutes 分';
 }
 
-/// 表头里的一格：可以拖右侧边缘调整列宽。
+/// 表头里的一格：边缘可以拖拽调整列宽。
+///
+/// 每列画**右边**那条拖拽条（它调整的是自己的宽度）；最后一列的右边
+/// 没有下一列，传 `resizeOnRight: false` 去掉。「位置」列左边还要有一条
+/// （「名称|命令行」与它之间的缝），那是 `resizeOnLeft`。
 class _ResizableHeaderCell extends StatelessWidget {
   const _ResizableHeaderCell({
     required this.width,
     required this.onResize,
     required this.child,
+    this.resizeOnLeft = false,
+    this.resizeOnRight = true,
   });
 
   final double width;
@@ -1346,28 +1385,38 @@ class _ResizableHeaderCell extends StatelessWidget {
   final ValueChanged<double> onResize;
   final Widget child;
 
+  /// 左侧有拖拽条（向左拖是加宽这一列）。
+  final bool resizeOnLeft;
+
+  /// 右侧有拖拽条（向右拖是加宽这一列）。最后一列设为 false。
+  final bool resizeOnRight;
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    Widget handle({required bool left}) => MouseRegion(
+      cursor: SystemMouseCursors.resizeColumn,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onHorizontalDragUpdate: (details) => onResize(
+          left ? -details.delta.dx : details.delta.dx,
+        ),
+        child: SizedBox(
+          width: 8,
+          child: Center(
+            child: Container(width: 1, color: scheme.outlineVariant),
+          ),
+        ),
+      ),
+    );
     return SizedBox(
       width: width,
-      // 文字区与数据行同宽（W-8）；最后 8px 是拖拽线，正好落在行尾的留白上。
+      // 文字区与数据行同宽（W-8）；拖拽条占 8px，落在行尾的留白上。
       child: Row(
         children: [
+          if (resizeOnLeft) handle(left: true),
           Expanded(child: child),
-          MouseRegion(
-            cursor: SystemMouseCursors.resizeColumn,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onHorizontalDragUpdate: (details) => onResize(details.delta.dx),
-              child: SizedBox(
-                width: 8,
-                child: Center(
-                  child: Container(width: 1, color: scheme.outlineVariant),
-                ),
-              ),
-            ),
-          ),
+          if (resizeOnRight) handle(left: false),
         ],
       ),
     );

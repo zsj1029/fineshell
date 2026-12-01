@@ -35,7 +35,7 @@ const _usage = '''
   --run <目录>             运行目录（放 socket 与日志，默认 ~/.finalshell/run）
 ''';
 
-const _version = '0.3.9';
+const _version = '0.4.5';
 
 void _log(String line) {
   try {

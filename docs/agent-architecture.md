@@ -237,12 +237,12 @@ packages/fs_client/
 验证该平台的 PTY 实现。自检覆盖：伪终端可用、初始输出、命令执行与回显、只发
 CR 即可回车、改窗口大小后仍可交互、Ctrl-C 中断前台作业、退出码。
 
-真机结果（2026-11-27，Ubuntu 20.04.6 / glibc 2.31 / x86_64）：
+真机结果（2026-11-30 复测，Ubuntu 20.04.6 / glibc 2.31 / x86_64；agent 0.4.5）：
 
 ```
-fs-agent 自检（linux x64）     通过 9，失败 0
+fs-agent 自检（linux x64）     通过 10，失败 0
 经 ssh 的完整链路              全部通过
-  agent=0.1.0 host=linux/x64 paths=posix
+  agent=0.4.5 host=linux/x64 paths=posix
 ```
 
 仍未验证：**macOS**。`posix_spawn_file_actions_addchdir_np`、`ioctl(TIOCSWINSZ)`

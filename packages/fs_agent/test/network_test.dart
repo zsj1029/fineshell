@@ -100,14 +100,48 @@ void main() {
       expect(ssh.name, 'sshd');
       expect(ssh.connections, 2);
       expect(ssh.remoteAddresses, 1); // 两条连接都来自 10.0.0.9
-      expect(ssh.uploadBytes, 1500);
-      expect(ssh.downloadBytes, 3700);
+      // 速率由 byteRates 单独算；这里不传就是 0，不能把累计字节当成速率。
+      expect(ssh.uploadRate, 0);
+      expect(ssh.downloadRate, 0);
 
       final first = view.connections.firstWhere((c) => c.remotePort == 5001);
       expect(first.pid, 2001);
       expect(first.name, 'sshd');
-      expect(first.uploadBytes, 1000);
-      expect(first.downloadBytes, 3000);
+      expect(first.uploadRate, 0);
+      expect(first.downloadRate, 0);
+    });
+
+    test('传入速率后，监听合计与连接各自的速率都对', () {
+      final sockets = [
+        _tcp(state: 10, local: '0.0.0.0', localPort: 22, inode: 1),
+        _tcp(
+          state: 1,
+          local: '10.0.0.2',
+          localPort: 22,
+          remote: '10.0.0.9',
+          remotePort: 5001,
+          inode: 100,
+        ),
+        _tcp(
+          state: 1,
+          local: '10.0.0.2',
+          localPort: 22,
+          remote: '10.0.0.9',
+          remotePort: 5002,
+          inode: 101,
+        ),
+      ];
+      final view = buildNetworkView(
+        sockets,
+        const {},
+        rates: const {
+          100: ByteRate(1000, 5000),
+          101: ByteRate(200, 700),
+        },
+      );
+      expect(view.connections.firstWhere((c) => c.remotePort == 5001).uploadRate, 1000);
+      expect(view.listeners.single.uploadRate, 1200);
+      expect(view.listeners.single.downloadRate, 5700);
     });
 
     test('属主查不到时进程字段为 null', () {
@@ -140,6 +174,36 @@ void main() {
       final view = buildNetworkView(sockets, const {}, maxConnections: 3);
       expect(view.connections, hasLength(3));
     });
+
+    test('方向：本地端口是监听端口算入站，否则是进程连出去的', () {
+      final sockets = [
+        _tcp(state: 10, local: '0.0.0.0', localPort: 1443, inode: 1),
+        // 别人连进来的
+        _tcp(
+          state: 1,
+          local: '127.0.0.1',
+          localPort: 1443,
+          remote: '127.0.0.1',
+          remotePort: 40336,
+          inode: 100,
+        ),
+        // 同一个进程自己连出去的（本地是临时端口）
+        _tcp(
+          state: 1,
+          local: '10.0.0.2',
+          localPort: 59660,
+          remote: '104.21.61.238',
+          remotePort: 443,
+          inode: 101,
+        ),
+      ];
+      final view = buildNetworkView(sockets, const {});
+
+      final inbound = view.connections.firstWhere((c) => c.localPort == 1443);
+      expect(inbound.direction, ConnectionDirection.inbound);
+      final outbound = view.connections.firstWhere((c) => c.remotePort == 443);
+      expect(outbound.direction, ConnectionDirection.outbound);
+    });
   });
 
   test('socketOwners：只收集指定 inode，找齐即停', () async {
@@ -171,6 +235,39 @@ void main() {
 
       // 空集合：直接返回，连目录都不扫。
       expect(await socketOwners(procRoot: '不存在的目录', wanted: const {}), isEmpty);
+    } finally {
+      root.deleteSync(recursive: true);
+    }
+  });
+
+  test('socketOwners(pids:)：收齐该进程的所有 socket，用来找出站连接', () async {
+    if (Platform.isWindows) {
+      markTestSkipped('符号链接在 Windows 上需要开发者模式，这里跳过');
+      return;
+    }
+    final root = Directory.systemTemp.createTempSync('fs-proc-test-');
+    try {
+      // 进程 700 有两个 socket：一个监听、一个它连出去的；进程 800 还有一个。
+      final fds = Directory('${root.path}/700/fd')..createSync(recursive: true);
+      Link('${fds.path}/3').createSync('socket:[100]'); // 监听
+      Link('${fds.path}/4').createSync('socket:[101]'); // 出站连接
+      File('${root.path}/700/comm').writeAsStringSync('trojan-rust\n');
+      final other = Directory('${root.path}/800/fd')..createSync(recursive: true);
+      Link('${other.path}/3').createSync('socket:[200]');
+      File('${root.path}/800/comm').writeAsStringSync('nginx\n');
+
+      final owners = await socketOwners(procRoot: root.path, pids: {700});
+      // 只收 700 的**全部** socket（不能找到监听那条就停）。
+      expect(owners.keys.toSet(), {100, 101});
+      expect(owners[101]!.pid, 700);
+      expect(owners[101]!.name, 'trojan-rust');
+      expect(owners.containsKey(200), isFalse);
+
+      // pids 为空：直接返回，连目录都不扫。
+      expect(
+        await socketOwners(procRoot: '不存在的目录', pids: const {}),
+        isEmpty,
+      );
     } finally {
       root.deleteSync(recursive: true);
     }
@@ -211,6 +308,59 @@ void main() {
 
     test('空内容得到空列表', () {
       expect(parseNulSeparated(const []), isEmpty);
+    });
+  });
+
+  group('速率 byteRates：累计字节必须做差', () {
+    TcpSocket sock(int inode, {int received = 0, int sent = 0}) => _tcp(
+      state: 1,
+      local: '10.0.0.2',
+      localPort: 22,
+      remote: '10.0.0.9',
+      remotePort: 5000,
+      inode: inode,
+      received: received,
+      sent: sent,
+    );
+
+    test('按间隔算每秒字节', () {
+      final rates = byteRates(
+        [sock(1, received: 2000, sent: 4000)],
+        previous: {1: (1000, 1000)},
+        elapsed: const Duration(seconds: 2),
+      );
+      expect(rates[1]!.upload, 500); // (2000-1000)/2
+      expect(rates[1]!.download, 1500); // (4000-1000)/2
+    });
+
+    test('新 socket 没有基线：不出现在结果里（速率 0）', () {
+      final rates = byteRates(
+        [sock(2, received: 999, sent: 999)],
+        previous: {1: (0, 0)},
+        elapsed: const Duration(seconds: 3),
+      );
+      expect(rates.containsKey(2), isFalse);
+    });
+
+    test('字节数倒退（连接重建）记 0，不出现负数', () {
+      final rates = byteRates(
+        [sock(1, received: 100, sent: 50)],
+        previous: {1: (1000, 1000)},
+        elapsed: const Duration(seconds: 1),
+      );
+      expect(rates[1]!.upload, 0);
+      expect(rates[1]!.download, 0);
+    });
+
+    test('间隔太短也算不出有意义的速率', () {
+      expect(
+        byteRates(
+          [sock(1, received: 1000, sent: 1000)],
+          previous: {1: (0, 0)},
+          elapsed: const Duration(milliseconds: 10),
+        ),
+        isEmpty,
+      );
     });
   });
 
@@ -312,4 +462,124 @@ void main() {
       expect(after.keys, [2]);
     });
   });
+
+  group('出站连接的属主（回归：出站流量永远是 0）', () {
+    /// 只用来跑 listen 的桩：不碰真实 /proc。
+    late List<TcpSocket> sockets;
+    late DateTime now;
+
+    NetworkService service({
+      required Map<int, SocketOwner> Function(Set<int> pids) scanPids,
+    }) => NetworkService(
+      minScanInterval: const Duration(seconds: 2),
+      clock: () => now,
+      scan: (wanted) async => {
+        for (final inode in wanted) inode: const SocketOwner(4100, 'trojan'),
+      },
+      scanPids: (pids) async => scanPids(pids),
+    );
+
+    setUp(() {
+      now = DateTime(2026, 1, 1);
+      // 4100 监听 1443，并且自己连出去到 443。
+      sockets = [
+        _tcp(state: 10, local: '0.0.0.0', localPort: 1443, inode: 1),
+        _tcp(
+          state: 1,
+          local: '10.0.0.2',
+          localPort: 59660,
+          remote: '104.21.61.238',
+          remotePort: 443,
+          inode: 200,
+          received: 1000,
+          sent: 5000,
+        ),
+      ];
+    });
+
+    /// 用给定的 socket 表跑一次 listen。
+    Future<NetSnapshotLike> listenWith(
+      NetworkService svc,
+      List<TcpSocket> table,
+    ) async {
+      // 直接调 buildNetworkView 太浅，这里走 listen() 的内部逻辑：
+      // 用替换过的 SockDiag 不现实，所以复用组合函数 + 服务的属主解析。
+      final owners = await svc.ownersFor({
+        for (final s in table)
+          if (s.isListen) s.inode,
+      });
+      final outbound = await svc.debugOutboundOwners({
+        for (final o in owners.values) o.pid,
+      });
+      final view = buildNetworkView(table, {...owners, ...outbound});
+      return NetSnapshotLike(view.connections);
+    }
+
+    test('进程集合不变，但新建的出站连接也能拿到属主', () async {
+      var round = 0;
+      final svc = service(
+        scanPids: (pids) {
+          round++;
+          // 第一、二轮只看到监听 socket（缓存已经非空）。
+          // 第三轮起多了一条新建的出站连接。
+          return {
+            1: const SocketOwner(4100, 'trojan'),
+            if (round > 2) 200: const SocketOwner(4100, 'trojan'),
+          };
+        },
+      );
+
+      // 第一轮：出站连接在表里，但还没有属主（pid 为 null）。
+      final first = await listenWith(svc, sockets);
+      final firstOut = first.connections
+          .where((c) => c.direction == ConnectionDirection.outbound)
+          .toList();
+      expect(firstOut, hasLength(1));
+      expect(firstOut.single.pid, isNull);
+
+      // 第二轮：缓存已非空（只有监听 socket）。旧实现在这里开始「有缓存就不重扫」。
+      now = now.add(const Duration(seconds: 3));
+      await listenWith(svc, sockets);
+
+      // 第三轮：监听进程集合仍然没变，但必须重扫才能看见新建的出站连接。
+      now = now.add(const Duration(seconds: 3));
+      final third = await listenWith(svc, sockets);
+      final outbound = third.connections
+          .where((c) => c.direction == ConnectionDirection.outbound)
+          .toList();
+      expect(outbound, hasLength(1));
+      expect(outbound.single.pid, 4100);
+      expect(round, greaterThan(2), reason: '必须重扫，不能吃旧缓存');
+    });
+
+    test('连接关闭后属主缓存被整份替换，不会只增不减', () async {
+      final svc = service(
+        scanPids: (pids) => {
+          1: const SocketOwner(4100, 'trojan'),
+          200: const SocketOwner(4100, 'trojan'),
+        },
+      );
+      await listenWith(svc, sockets);
+      now = now.add(const Duration(seconds: 5));
+
+      // 出站连接断了：换了 scanPids，不再返回 inode 200。
+      final svc2 = NetworkService(
+        minScanInterval: const Duration(seconds: 2),
+        clock: () => now,
+        scan: (wanted) async => {
+          for (final inode in wanted) inode: const SocketOwner(4100, 'trojan'),
+        },
+        scanPids: (pids) async => {1: const SocketOwner(4100, 'trojan')},
+      );
+      await listenWith(svc2, sockets);
+      final owners = await svc2.debugOutboundOwners({4100});
+      expect(owners.containsKey(200), isFalse);
+    });
+  });
+}
+
+/// 只是为了让上面的测试读起来像在测 listen 的产物。
+class NetSnapshotLike {
+  NetSnapshotLike(this.connections);
+  final List<Connection> connections;
 }

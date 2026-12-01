@@ -35,8 +35,8 @@ NetListener _l(
   name: name,
   connections: connections,
   remoteAddresses: ips,
-  uploadBytes: upload,
-  downloadBytes: download,
+  uploadRate: upload,
+  downloadRate: download,
 );
 
 NetConnection _c(
@@ -46,15 +46,18 @@ NetConnection _c(
   int remotePort, {
   int upload = 0,
   int download = 0,
+  int? pid,
+  NetDirection direction = NetDirection.inbound,
 }) => NetConnection(
   localAddress: local,
   localPort: localPort,
   remoteAddress: remote,
   remotePort: remotePort,
-  pid: null,
+  pid: pid,
   name: null,
-  uploadBytes: upload,
-  downloadBytes: download,
+  uploadRate: upload,
+  downloadRate: download,
+  direction: direction,
 );
 
 void main() {
@@ -148,7 +151,7 @@ void main() {
           listeners,
           NetListenerSort.upload,
           false,
-        ).map((l) => l.uploadBytes),
+        ).map((l) => l.uploadRate),
         [5000, 100, 0],
       );
       expect(
@@ -203,7 +206,7 @@ void main() {
           connections,
           NetConnectionSort.upload,
           false,
-        ).map((c) => c.uploadBytes),
+        ).map((c) => c.uploadRate),
         [99, 10],
       );
       // 位置：按归属地文字排（回调决定顺序）。'中国' < '美国'（按码位）。
@@ -214,6 +217,54 @@ void main() {
         locate: (ip) => ip == '2.2.2.2' ? '中国' : '美国',
       );
       expect(byLocation.first.remoteAddress, '2.2.2.2');
+    });
+  });
+
+  group('连接按方向分组', () {
+    final listener = _l('0.0.0.0', 1443, pid: 4100, name: 'trojan-rust');
+    final all = [
+      // 入站：别人连到 1443
+      _c('127.0.0.1', 1443, '127.0.0.1', 40336, pid: 4100),
+      // 出站：同一进程连到 Cloudflare:443（本地是临时端口）
+      _c(
+        '192.168.1.5',
+        59660,
+        '104.21.61.238',
+        443,
+        pid: 4100,
+        direction: NetDirection.outbound,
+      ),
+      // 别的进程的出站，不属于这个监听
+      _c(
+        '192.168.1.5',
+        50000,
+        '1.1.1.1',
+        443,
+        pid: 9999,
+        direction: NetDirection.outbound,
+      ),
+      // 别的端口的入站
+      _c('127.0.0.1', 22, '127.0.0.1', 50001, pid: 4100),
+    ];
+
+    test('入站按端口归属，出站按 pid 归属', () {
+      final grouped = connectionsForListener(listener, all);
+      expect(grouped.inbound.map((c) => c.localPort), [1443]);
+      expect(grouped.outbound.map((c) => c.remoteAddress), ['104.21.61.238']);
+    });
+
+    test('监听没有 pid 时不显示任何出站', () {
+      final grouped = connectionsForListener(_l('0.0.0.0', 1443), all);
+      expect(grouped.outbound, isEmpty);
+      expect(grouped.inbound, hasLength(1));
+    });
+
+    test('通配监听认领任意本地地址上的同端口连接', () {
+      final grouped = connectionsForListener(
+        listener,
+        [_c('10.1.2.3', 1443, '10.1.2.9', 5000)],
+      );
+      expect(grouped.inbound, hasLength(1));
     });
   });
 

@@ -904,6 +904,11 @@ class _TerminalAreaState extends State<_TerminalArea> {
                             key: ValueKey(terminal.id),
                             terminal: terminal,
                             onWrite: (data) => _writeFrom(terminal, data),
+                            loadHistory: () async {
+                              final snapshot =
+                                  await widget.session.client.history();
+                              return snapshot.commands;
+                            },
                           ),
                       ],
                     ),
@@ -1085,6 +1090,7 @@ class _TerminalView extends StatefulWidget {
   const _TerminalView({
     required this.terminal,
     required this.onWrite,
+    this.loadHistory,
     super.key,
   });
 
@@ -1092,6 +1098,9 @@ class _TerminalView extends StatefulWidget {
 
   /// 这个终端的输入去哪：由终端区决定（同步开启时会扇出）。
   final void Function(String data) onWrite;
+
+  /// 从远端主机读 shell 历史（命令输入栏的「历史」按钮用）。
+  final Future<List<String>> Function()? loadHistory;
 
   @override
   State<_TerminalView> createState() => _TerminalViewState();
@@ -1135,6 +1144,7 @@ class _TerminalViewState extends State<_TerminalView> {
             widget.onWrite(data);
           },
           terminalFocus: _focus,
+          loadHistory: widget.loadHistory,
         ),
       ],
     );

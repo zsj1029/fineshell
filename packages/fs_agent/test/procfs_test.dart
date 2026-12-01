@@ -12,9 +12,10 @@ String _statLine(
   int utime = 5,
   int stime = 7,
   int rss = 321,
+  int startTime = 123456,
 }) =>
     '$pid ($comm) S 1 4242 4242 0 -1 4194560 1234 0 0 0 '
-    '$utime $stime 0 0 20 0 4 0 123456 888888 $rss 18446744073709551615 '
+    '$utime $stime 0 0 20 0 4 0 $startTime 888888 $rss 18446744073709551615 '
     '0 0 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n';
 
 void main() {
@@ -29,6 +30,13 @@ void main() {
       expect(stat.cpuTicks, 12);
       expect(stat.threads, 4);
       expect(stat.rssPages, 321);
+    });
+
+    test('starttime 取字段 22：pid 复用时要靠它区分新旧进程', () {
+      // 样例里字段 22 的值。
+      expect(parseStatLine(_statLine('nginx'))!.startTime, 123456);
+      final reused = _statLine('nginx').replaceFirst('123456', '999999');
+      expect(parseStatLine(reused)!.startTime, 999999);
     });
 
     test('comm 里有空格和括号也能切开（按最后一个右括号）', () {
@@ -175,6 +183,19 @@ overlay /var/lib/docker/overlay2/abc/merged overlay rw 0 0
       final thread = service.read().firstWhere((p) => p.pid == 300);
       expect(thread.command, 'kthreadd');
     });
+
+    test('每次采样都重新读命令行（不做缓存：缓存会把堆撑大）', () {
+      final service = ProcessService(fs: ProcFs(root: root.path));
+      expect(
+        service.read().firstWhere((p) => p.pid == 200).command,
+        'python3|python3 -m http.server 8000',
+      );
+
+      // 删掉 cmdline：下一次采样读不到，命令退化成 comm。说明没有缓存旧值。
+      File('${root.path}/200/cmdline').deleteSync();
+      final second = service.read().firstWhere((p) => p.pid == 200);
+      expect(second.command, 'python3');
+    });
   });
 }
 
@@ -187,10 +208,18 @@ void _makeProc(
   required int utime,
   required int stime,
   required int rss,
+  int startTime = 123456,
 }) {
   final dir = Directory('${root.path}/$pid')..createSync();
   File('${dir.path}/stat').writeAsStringSync(
-    _statLine(comm, pid: pid, utime: utime, stime: stime, rss: rss),
+    _statLine(
+      comm,
+      pid: pid,
+      utime: utime,
+      stime: stime,
+      rss: rss,
+      startTime: startTime,
+    ),
   );
   File('${dir.path}/status')
       .writeAsStringSync('Name:\t$comm\nUid:\t$uid\t$uid\t$uid\t$uid\n');

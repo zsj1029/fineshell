@@ -87,6 +87,14 @@ class Methods {
   /// 单个进程的详情：`{pid}` → `{pid, cmdline, cwd, exe, environ, environUnavailable}`。
   static const processDetail = 'process.detail';
 
+  /// shell 的历史命令：`{}` → `{shell, path, commands: [String], unsupported?}`。
+  ///
+  /// 直接读 `~/.bash_history` / `~/.zsh_history`，不用 `history` 内建：
+  /// 内建只在交互 shell 里有（我们走 `sh -c`），而且受 HISTSIZE 截断。
+  /// **只给命令、不给时间**：时间戳要远端预先配 `HISTTIMEFORMAT` 才有，
+  /// 且补不回已写的记录。
+  static const historyList = 'history.list';
+
   /// 网络页：`{}` → `{listeners: [...], connections: [...]}`（数据来自 `ss`）。
   static const netListen = 'net.listen';
 

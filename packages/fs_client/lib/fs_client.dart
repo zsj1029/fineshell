@@ -536,6 +536,17 @@ class AgentClient {
     ];
   }
 
+  /// shell 历史命令：读远端 `~/.bash_history` 等文件。
+  ///
+  /// 不用 `history` 内建：它只在交互 shell 里有，而且受 HISTSIZE 截断。
+  Future<HistorySnapshot> history() async {
+    final raw = await _peer.request(
+      Methods.historyList,
+      const <String, Object?>{},
+    );
+    return HistorySnapshot.fromJson((raw as Map).cast<String, Object?>());
+  }
+
   /// 网络页：监听端口与已建立的连接（数据来自远端 `ss`）。
   Future<NetSnapshot> network() async {
     final raw = await _peer.request(
@@ -700,8 +711,8 @@ class NetListener {
     required this.name,
     required this.connections,
     required this.remoteAddresses,
-    required this.uploadBytes,
-    required this.downloadBytes,
+    required this.uploadRate,
+    required this.downloadRate,
   });
 
   final String address;
@@ -717,9 +728,9 @@ class NetListener {
   /// 不同远端地址的个数。
   final int remoteAddresses;
 
-  /// 这个监听下所有连接的累计上传（客户端发来的字节）与下载（发给客户端的字节）。
-  final int uploadBytes;
-  final int downloadBytes;
+  /// 这个监听下所有连接的**当前速率**（字节/秒），不是累计总量。
+  final int uploadRate;
+  final int downloadRate;
 
   factory NetListener.fromJson(Map<String, Object?> json) => NetListener(
     address: json['address'] as String? ?? '',
@@ -728,12 +739,21 @@ class NetListener {
     name: json['name'] as String?,
     connections: (json['connections'] as num?)?.toInt() ?? 0,
     remoteAddresses: (json['remoteAddresses'] as num?)?.toInt() ?? 0,
-    uploadBytes: (json['uploadBytes'] as num?)?.toInt() ?? 0,
-    downloadBytes: (json['downloadBytes'] as num?)?.toInt() ?? 0,
+    uploadRate: (json['uploadBytesPerSecond'] as num?)?.toInt() ?? 0,
+    downloadRate: (json['downloadBytesPerSecond'] as num?)?.toInt() ?? 0,
   );
 }
 
 /// 网络页里的一条已建立连接。
+/// 一条连接的方向：别人连进来的，还是进程自己连出去的。
+enum NetDirection {
+  inbound,
+  outbound;
+
+  static NetDirection parse(Object? value) =>
+      value == 'outbound' ? NetDirection.outbound : NetDirection.inbound;
+}
+
 class NetConnection {
   const NetConnection({
     required this.localAddress,
@@ -742,8 +762,9 @@ class NetConnection {
     required this.remotePort,
     required this.pid,
     required this.name,
-    required this.uploadBytes,
-    required this.downloadBytes,
+    required this.uploadRate,
+    required this.downloadRate,
+    this.direction = NetDirection.inbound,
   });
 
   final String localAddress;
@@ -753,9 +774,12 @@ class NetConnection {
   final int? pid;
   final String? name;
 
-  /// 累计上传（客户端发来的字节）与下载（发给客户端的字节）。
-  final int uploadBytes;
-  final int downloadBytes;
+  /// 当前速率（字节/秒），不是累计总量。
+  final int uploadRate;
+  final int downloadRate;
+
+  /// 入站 / 出站。
+  final NetDirection direction;
 
   factory NetConnection.fromJson(Map<String, Object?> json) => NetConnection(
     localAddress: json['localAddress'] as String? ?? '',
@@ -764,9 +788,44 @@ class NetConnection {
     remotePort: (json['remotePort'] as num?)?.toInt() ?? 0,
     pid: (json['pid'] as num?)?.toInt(),
     name: json['name'] as String?,
-    uploadBytes: (json['uploadBytes'] as num?)?.toInt() ?? 0,
-    downloadBytes: (json['downloadBytes'] as num?)?.toInt() ?? 0,
+    uploadRate: (json['uploadBytesPerSecond'] as num?)?.toInt() ?? 0,
+    downloadRate: (json['downloadBytesPerSecond'] as num?)?.toInt() ?? 0,
+    direction: NetDirection.parse(json['direction']),
   );
+}
+
+/// `history.list` 的结果。
+class HistorySnapshot {
+  const HistorySnapshot({
+    required this.shell,
+    required this.path,
+    required this.commands,
+    this.unsupported,
+  });
+
+  /// 读到的是哪个 shell 的历史（`bash` / `zsh` / `fish`）。
+  final String? shell;
+
+  /// 文件路径。
+  final String? path;
+
+  /// 按时间正序（旧的在前）。
+  final List<String> commands;
+
+  /// 非空表示远端没有历史文件，或平台不支持（如 Windows）。
+  final String? unsupported;
+
+  factory HistorySnapshot.fromJson(Map<String, Object?> json) =>
+      HistorySnapshot(
+        shell: json['shell'] as String?,
+        path: json['path'] as String?,
+        commands: [
+          for (final command in (json['commands'] as List? ?? const [])
+              .whereType<String>())
+            command,
+        ],
+        unsupported: json['unsupported'] as String?,
+      );
 }
 
 /// `net.listen` 的结果。[unsupported] 非空时（如 Windows）两个列表都是空的。

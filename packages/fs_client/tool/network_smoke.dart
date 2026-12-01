@@ -125,9 +125,10 @@ Future<void> main(List<String> args) async {
     check('有监听端口', net.listeners.isNotEmpty, '${net.listeners.length} 个');
     check('监听端口都有进程名（本用户可见的）', net.listeners.any((l) => l.name != null));
     check(
-      '连接的字节数不全为 0（有流量）',
-      net.connections.isEmpty ||
-          net.connections.any((c) => c.uploadBytes + c.downloadBytes > 0),
+      // 第一次取表没有基线：速率必须全是 0，而不是把累计字节当成速率。
+      '第一次取表没有基线，速率全为 0',
+      net.listeners.every((l) => l.uploadRate == 0 && l.downloadRate == 0) &&
+          net.connections.every((c) => c.uploadRate == 0 && c.downloadRate == 0),
     );
 
     stdout.writeln('');
@@ -136,15 +137,124 @@ Future<void> main(List<String> args) async {
       stdout.writeln(
         '  ${l.address}:${l.port}  pid=${l.pid ?? '-'}  ${l.name ?? '-'}  '
         '连接=${l.connections}  IP=${l.remoteAddresses}  '
-        '上传=${l.uploadBytes}  下载=${l.downloadBytes}',
+        '上传=${l.uploadRate}B/s  下载=${l.downloadRate}B/s',
       );
     }
     stdout.writeln('已建立的连接（前 15 条，共 ${net.connections.length}）：');
     for (final c in net.connections.take(15)) {
       stdout.writeln(
         '  ${c.localAddress}:${c.localPort} <- ${c.remoteAddress}:${c.remotePort}  '
-        'pid=${c.pid ?? '-'}  ${c.name ?? '-'}  上传=${c.uploadBytes}  下载=${c.downloadBytes}',
+        'pid=${c.pid ?? '-'}  ${c.name ?? '-'}  上传=${c.uploadRate}B/s  下载=${c.downloadRate}B/s',
       );
+    }
+
+    // ---- 速率是「当前」，不是累计 ----
+    //
+    // 判据：有流量时速率非零；流量停了之后，同一个监听的速率要掉下来。
+    // 如果实现成累计字节，停下来以后数字只会保持或继续变大，不会下降。
+    final sshdBefore = _sshdRate(net);
+    {
+      // 走本机 ssh 连接吐 2 MB：这条连接就是 sshd 上的一个连接。
+      await client.exec('head -c 2000000 /dev/zero | tr "\\0" a');
+      final busy = await client.network();
+      final busyRate = _sshdRate(busy);
+      check(
+        '有流量时 sshd 监听的速率非零',
+        busyRate != null && busyRate > 0,
+        'rate=$busyRate',
+      );
+
+      await Future<void>.delayed(const Duration(seconds: 6));
+      final idle = await client.network();
+      final idleRate = _sshdRate(idle);
+      check(
+        '流量停止后速率回落（不是累计值）',
+        idleRate != null && busyRate != null && idleRate < busyRate ~/ 4,
+        'busy=$busyRate idle=$idleRate before=$sshdBefore',
+      );
+      stdout.writeln(
+        '  速率：空闲前=${sshdBefore ?? '-'}B/s  传输中=${busyRate ?? '-'}B/s  '
+        '停止后=${idleRate ?? '-'}B/s',
+      );
+    }
+
+    // ---- 入站 / 出站 ----
+    //
+    // 出站连接要靠 pid 归到监听上，而「进程 A 连出去」只有 A 自己也是监听
+    // 进程时才看得见（FinalShell 里就是同一个进程既监听又连出去，比如
+    // trojan-rust：本地 1443 收连接，同时连 Cloudflare:443）。
+    //
+    // socat 的 `fork` 会把连接交给子进程，父进程只听，造不出这种形态；
+    // 这里用 perl 在一个进程里建两个 socket，并且持续有流量：
+    // 探针监听 18090，同时自己连到 18090 并不断写数据（对端是它自己的
+    // 监听，内核会把数据收进 accept 队列，不需要额外读）。
+    // 这样「出站」页签既要有条目，速率也必须非 0。
+    final outboundTerminal = await client.openTerminal(columns: 80, rows: 24);
+    try {
+      await outboundTerminal.write(
+        'perl -MIO::Socket::INET -e \''
+        // 探针：监听 18090，同时自己连出到 18090 并持续写 64 KiB/轮。
+        '\$l=IO::Socket::INET->new(Listen=>5,LocalPort=>18090,ReuseAddr=>1,'
+        'Proto=>"tcp") or die \$!;'
+        '\$o=IO::Socket::INET->new(PeerAddr=>"127.0.0.1",PeerPort=>18090,'
+        'Proto=>"tcp") or die \$!;'
+        // accept 出来读走，避免 TCP 窗口塞满后写入阻塞。
+        '\$i=\$l->accept() or die \$!;'
+        '\$p="x" x 65536;'
+        'for (1..80) { syswrite(\$o,\$p); my \$b; sysread(\$i,\$b,65536);'
+        ' select(undef,undef,undef,0.2); }\' &\r',
+      );
+      // 给第一轮采样留时间，再取表：第二次才有基线。
+      await Future<void>.delayed(const Duration(seconds: 3));
+      final withOutbound = await client.network();
+      await Future<void>.delayed(const Duration(seconds: 3));
+      final second = await client.network();
+
+      final outbound = [
+        for (final c in second.connections)
+          if (c.direction == NetDirection.outbound) c,
+      ];
+      check('有出站连接', outbound.isNotEmpty, '${outbound.length} 条');
+
+      // 找到「自己监听 18090、又连出去」的那个进程。
+      final selfListen = withOutbound.listeners
+          .where((l) => l.port == 18090 && l.pid != null)
+          .toList();
+      check('单进程监听的端口解析出了 pid', selfListen.isNotEmpty);
+      final pid = selfListen.isEmpty ? null : selfListen.first.pid;
+      final own = [
+        for (final c in outbound)
+          if (pid != null && c.pid == pid) c,
+      ];
+      check(
+        '同一进程的出站连接解析出了属主',
+        own.isNotEmpty,
+        'outbound=${outbound.map((c) => '${c.localPort}->${c.remotePort}:${c.pid}').join(' ')}',
+      );
+      check(
+        '出站连接的属主同时也是监听进程（界面能挂到监听下面）',
+        own.isNotEmpty,
+        'pid=$pid',
+      );
+      // 关键：出站连接也必须算出速率（回归：「出站永远是 0」）。
+      check(
+        '出站连接有非零速率',
+        own.any((c) => c.uploadRate + c.downloadRate > 0),
+        own.map((c) => '${c.localPort}:${c.uploadRate}+${c.downloadRate}').join(' '),
+      );
+
+      stdout.writeln('');
+      stdout.writeln('出站连接（前 10 条）：');
+      for (final c in outbound.take(10)) {
+        stdout.writeln(
+          '  ${c.localAddress}:${c.localPort} -> '
+          '${c.remoteAddress}:${c.remotePort}  pid=${c.pid ?? '-'}  '
+          '上传=${c.uploadRate}B/s  下载=${c.downloadRate}B/s',
+        );
+      }
+      await outboundTerminal.write('pkill -f "LocalPort=>18090" || true\r');
+    } finally {
+      await outboundTerminal.kill();
     }
 
     // ---- 进程详情：取第一个有 pid 的监听进程 ----
@@ -186,6 +296,16 @@ Future<void> main(List<String> args) async {
   stdout.writeln('');
   stdout.writeln(failures == 0 ? '全部通过' : '$failures 项失败');
   exit(failures == 0 ? 0 : 1);
+}
+
+/// 监听 22 端口（sshd）当前的下载速率合计（B/s）；找不到返回 null。
+int? _sshdRate(NetSnapshot snapshot) {
+  final sshd = [
+    for (final l in snapshot.listeners)
+      if (l.port == 22) l,
+  ];
+  if (sshd.isEmpty) return null;
+  return sshd.fold<int>(0, (sum, l) => sum + l.downloadRate);
 }
 
 /// 调试输出：设 NETWORK_SMOKE_DEBUG=1 打开，打印 ssh 的标准错误。

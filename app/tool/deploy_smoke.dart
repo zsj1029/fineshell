@@ -13,7 +13,7 @@ import 'dart:io';
 import 'package:fineshell/session/host_session.dart';
 import 'package:fs_client/fs_client.dart';
 
-const _version = '0.3.9';
+const _version = '0.4.5';
 
 class _FileBinaries implements AgentBinaries {
   @override

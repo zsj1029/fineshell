@@ -5,6 +5,7 @@
 | 目录 | 来源 | 许可证 | 改动 |
 |---|---|---|---|
 | `packages/bao_conpty` | BaoCode 仓库 `packages/bao_conpty`（2026-11-27 快照） | MIT | 无。原样复制，仅删去 `.dart_tool` 与 `pubspec.lock` |
+| `packages/bao_xterm` | BaoCode 仓库 `packages/bao_xterm`（2026-11-27 快照） | MIT | 无。原样复制（xterm.js 的 Dart 移植），上游 1543 个测试一起搬 |
 
 ## 关于 BaoCode 仓库的许可证
 

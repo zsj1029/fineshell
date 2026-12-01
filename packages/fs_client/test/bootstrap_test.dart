@@ -37,7 +37,7 @@ void main() {
     test('带会话 id、版本目录和宽限期', () {
       final command = bootstrap.command(sessionId: 'abcd', resume: false);
       expect(command, contains('--session abcd'));
-      expect(command, contains('.finalshell/agent/0.3.9/fs-agent'));
+      expect(command, contains('.finalshell/agent/0.4.5/fs-agent'));
       expect(command, contains('--grace 10800'));
       expect(command, isNot(contains('--resume')));
     });
@@ -208,7 +208,7 @@ class _Binaries implements AgentBinaries {
   final List<int>? bytes;
 
   @override
-  String get version => '0.3.9';
+  String get version => '0.4.5';
 
   @override
   Future<List<int>?> read(String platform) async => bytes;

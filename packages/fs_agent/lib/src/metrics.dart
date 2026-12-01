@@ -106,21 +106,26 @@ class MetricsService {
     }
 
     final stream = streams.open('metrics');
-    final period = Duration(
-      milliseconds:
-          (intervalMs ??
-                  selected.map((c) => c.interval.inMilliseconds).reduce(_min))
-              .clamp(200, 60000),
-    );
+    // 客户端指定的间隔只作为**上限**：每个采集器有自己的节奏，磁盘 30 秒
+    // 一次就够，没理由跟着指标流每秒去 statvfs 一遍所有挂载点。
+    //
+    // 早先这里直接拿 intervalMs 当全局周期，`_collect` 每轮把所有采集器
+    // 都跑一遍——`disk.usage` 声明了 30 秒，实际每秒在跑，是内存冲高的
+    // 主要来源之一。
+    final ceiling = (intervalMs ?? 1000).clamp(200, 60000);
 
     // [rollup] 为真时只采一次（列表页看当前值），否则持续推。
     if (rollup) {
-      final sample = await _collect(selected);
+      final sample = await _collect(selected, Duration.zero);
       stream.addText(jsonEncode(sample));
       stream.addText('\n');
       stream.close();
       return {'streamId': stream.id};
     }
+
+    // 每个采集器上次采样的时间：到自己的间隔才重采，没到就沿用上次的值。
+    final lastAt = <String, DateTime>{};
+    var lastSample = <String, Object?>{};
 
     var running = false;
     Future<void> tick() async {
@@ -130,7 +135,13 @@ class MetricsService {
       if (!linked) return;
       running = true;
       try {
-        final sample = await _collect(selected);
+        final sample = await _collect(
+          selected,
+          Duration(milliseconds: ceiling),
+          lastAt: lastAt,
+          previous: lastSample,
+        );
+        lastSample = sample;
         stream.addText(jsonEncode(sample));
         stream.addText('\n');
       } on Object {
@@ -144,7 +155,14 @@ class MetricsService {
     // 周期，先空等 1 秒——用户看到的是空白面板。这是「监控要 3 秒才出
     // 数据」的一半原因。
     unawaited(tick());
-    final timer = Timer.periodic(period, (_) => tick());
+    // 定时器按「最快的那个采集器」的节奏走（通常 CPU/网络是 1 秒），
+    // 但不超过客户端要的 ceiling。具体某个采集器这轮要不要重采，由
+    // _collect 按它自己的间隔判断。
+    final tickMs = [
+      for (final c in selected) c.interval.inMilliseconds,
+      ceiling,
+    ].reduce(_min).clamp(200, ceiling);
+    final timer = Timer.periodic(Duration(milliseconds: tickMs), (_) => tick());
     _timers[stream.id] = timer;
 
     // 客户端取消或连接断开时停掉。
@@ -154,7 +172,7 @@ class MetricsService {
       }),
     );
 
-    return {'streamId': stream.id, 'intervalMs': period.inMilliseconds};
+    return {'streamId': stream.id, 'intervalMs': tickMs};
   }
 
   /// 采一轮。
@@ -162,15 +180,50 @@ class MetricsService {
   /// **并行跑**，不是串行：每个采集器都要读文件或跑命令（CPU 和网络各
   /// 读一次 `/proc`，磁盘要 fork 一个 `df`），串行时耗时相加，并行只花
   /// 最慢那个的时间。磁盘的 `df` 是这里面最慢的，串行时它是主要延迟。
-  Future<Map<String, Object?>> _collect(List<Collector> collectors) async {
+  ///
+  /// [ceiling] 是客户端要的采样上限：[lastAt] 里记着每个采集器上次采的
+  /// 时间，没到它自己 `interval` 的采集器直接沿用 [previous] 里的旧值，
+  /// 不重采。这样磁盘 30 秒才 statvfs 一遍，而 CPU 仍然每秒一次。
+  Future<Map<String, Object?>> _collect(
+    List<Collector> collectors,
+    Duration ceiling, {
+    Map<String, DateTime>? lastAt,
+    Map<String, Object?> previous = const {},
+  }) async {
     final host = HostProbe.current();
+    final now = DateTime.now();
+    final due = <Collector>[];
+    final reused = <String, Object?>{};
+    for (final collector in collectors) {
+      final last = lastAt?[collector.name];
+      if (last != null &&
+          !collectorDue(
+            now: now,
+            lastAt: last,
+            interval: collector.interval,
+            ceiling: ceiling,
+          )) {
+        final old = previous[collector.name];
+        if (old != null) reused[collector.name] = old;
+        continue;
+      }
+      due.add(collector);
+    }
+
     final entries = await Future.wait([
-      for (final collector in collectors) _sampleOne(collector, host),
+      for (final collector in due) _sampleOne(collector, host),
     ]);
-    return {
+    final fresh = <String, Object?>{
       for (final entry in entries)
         if (entry != null) entry.key: entry.value,
     };
+    // 这一轮实际采了的，记下时间；沿用旧值的不更新，下次到期再采。
+    if (lastAt != null) {
+      for (final name in fresh.keys) {
+        lastAt[name] = now;
+      }
+    }
+    return {...reused, ...fresh};
   }
 
   /// 采一个；不可用或出错时返回 null。
@@ -202,4 +255,22 @@ class MetricsService {
   };
 
   static int _min(int a, int b) => a < b ? a : b;
+}
+
+/// 一个采集器这一轮该不该重采。
+///
+/// 间隔取 collector 自己声明的与 [ceiling]（客户端要的刷新上限）中**较大**
+/// 的：磁盘 30 秒一次足够，客户端要每秒刷新也不该让它每秒 `statvfs` 一遍
+/// 所有挂载点。反过来，CPU 声明 1 秒、客户端要 1 秒，就 1 秒。
+///
+/// **取小是错的**：`min(30s, 1s) = 1s`，等于忽略采集器自己的间隔——早先
+/// 就是这么写的，实测让磁盘每秒扫一遍挂载点。
+bool collectorDue({
+  required DateTime now,
+  required DateTime lastAt,
+  required Duration interval,
+  required Duration ceiling,
+}) {
+  final period = interval > ceiling ? interval : ceiling;
+  return now.difference(lastAt) >= period;
 }

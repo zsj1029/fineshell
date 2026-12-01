@@ -1,7 +1,7 @@
 # 与 BaoCode 的逐模块对照
 
 > 每个模块：**对应 BaoCode 的哪部分 / 复用了什么 / 哪些地方做了不同选择、为什么**。
-> 2026-11-27 全量复核。
+> 2026-11-30 复核；19 个模块。
 
 ## 总览
 
@@ -331,20 +331,22 @@
 | 密码保存 | `lib/remote/ssh_passwords.dart` + `lib/models/secret_store*.dart`（系统钥匙串） | **移植思路**：`security/secret_store.dart`（Windows DPAPI 密文文件 / macOS `security` / Linux `secret-tool`）+ `security/windows_dpapi.dart`（ffi 直接调 crypt32）。密码不进 `hosts.json`；表单与密码弹窗都有「保存密码」勾选；保存的密码被 ssh 拒绝时自动删除并改问用户 | 移植时去掉了 BaoCode 的**明文文件回退**：没有钥匙环就拒绝保存并说明原因，不退化成明文 |
 | 右键菜单 | `lib/ide/ide_menu.dart`（VS Code 自定义菜单） | **按尺寸重写**：`ui/ide_menu.dart`（13px 字、24px 行高、8px 圆角、`menu.*` 颜色、贴边翻转），用于终端右键与主机列表 | Material 的 `PopupMenu` 又高又空，用户明确要求换掉 |
 | 终端滚动条 | BaoCode 的聊天缩略图（`chat/widgets/chat_minimap.dart`，2400 行） | **按它的结构与参数移植**到 `terminal/terminal_minimap.dart`：行取样（布局高 × `_scale 0.14`）→ 256px 瓦片缓存图片（`toImageSync`，最多 24 张，LRU）→ 视口「玻璃」与视口外压暗 → 命令黄条（`_userMark 3px`）画在最上层 → 指针吸附 `_snapReach 26px` 内的黄条，预览显示该命令上下各 10 行 | 终端一行是等高文本，没有聊天的气泡/代码块/动画玻璃；回滚很长时缩略图跟随视口平移（和它一样是窗口而不是全量压缩），裁剪旧行后瓦片靠行数变化失效重画 |
-| 网络页 | 无（BaoCode 没有监听端口页） | **自写**：agent `packages/fs_agent/lib/src/network.dart` + `sockdiag.dart`。TCP 表用 netlink `sock_diag`（`ss` 底下用的同一个接口）直接读，`dart:ffi` 调 `socket/send/recv`；属主进程遍历 `/proc/<pid>/fd` 反查 `socket:[inode]`，进程名读 `/proc/<pid>/comm`。**不调用 `ss` 等外部命令**；协议方法 `net.listen`；应用 `app/lib/network/network_panel.dart`，每 3 秒刷新 | 对标 FinalShell 的「网络」页。**只给监听解析属主**（连接明细本来就没有进程列，FinalShell 也没有），并且**不做定时重扫**：监听 socket 的 inode 稳定，进程重启必然换 inode，所以缓存一次即可，稳态下不再扫 `/proc`。这一点是实测出来的：早先每轮刷新都因为「有缺项」全量扫一遍 `/proc/<pid>/fd`，守护进程内存从 7 MB 涨到 **110 MB 且不回落**；改完后 120 次每秒轮询稳定在 ~18 MB（见 `packages/fs_client/tool/daemon_mem_probe.dart`）。每连接与每个监听的**上传/下载字节数**来自 `tcp_info`：`bytes_received` 为上传（客户端发来的），`bytes_sent` 为下载，已用 `ss -tin` 逐条核对。IP 归属地**只到国家级**：`app/lib/geo/`（纯 Dart 的 MMDB 读取器 `mmdb_reader.dart` + `geo_locator.dart`）查 `assets/geoip/geoip.metadb`（MetaCubeX / mihomo 的库，`database_type` 为 `Meta-geoip0`）。这个库**没有省、市与运营商**，所以不会显示「上海市 中国联通」那样的详细信息；要详细的，需要另外的库（如 ip2region、纯真 qqwry）|
+| 网络页 | 无（BaoCode 没有监听端口页） | **自写**：agent `packages/fs_agent/lib/src/network.dart` + `sockdiag.dart`。TCP 表用 netlink `sock_diag`（`ss` 底下用的同一个接口）直接读，`dart:ffi` 调 `socket/send/recv`；属主进程遍历 `/proc/<pid>/fd` 反查 `socket:[inode]`，进程名读 `/proc/<pid>/comm`。**不调用 `ss` 等外部命令**；协议方法 `net.listen`；应用 `app/lib/network/network_panel.dart`，每 3 秒刷新 | 对标 FinalShell 的「网络」页。**分层解析属主**：监听 socket 按 inode 找（找齐即停）；**监听进程自己连出去**的连接按 pid 找（只扫这几个进程的 fd，`socketOwners(pids:)`）。连接区按方向分**入站 / 出站两个页签**（2026-11-30 加）：入站按端口归属，出站按 pid 归属到监听进程——只看端口会把出站全漏掉，因为出站连接的本地端口是临时端口。并且**不做定时重扫**：监听 socket 的 inode 稳定，进程重启必然换 inode，所以缓存一次即可，稳态下不再扫 `/proc`。这一点是实测出来的：早先每轮刷新都因为「有缺项」全量扫一遍 `/proc/<pid>/fd`，守护进程内存从 7 MB 涨到 **110 MB 且不回落**；改完后 120 次每秒轮询稳定在 ~18 MB（见 `packages/fs_client/tool/daemon_mem_probe.dart`）。每连接与每个监听的**上传/下载是周期速率**（字节/秒），不是累计总量：内核 `tcp_info` 的 `bytes_received`（上传，客户端发来的）与 `bytes_sent`（下载）本身是累计值，agent 用相邻两次取表的差值除以间隔算成速率（`byteRates`，2026-11-30 改）；页面关掉几分钟再打开时，间隔超过 30 秒不把差值当速率，避免拿平均值冒充实时值。IP 归属地**只到国家级**：`app/lib/geo/`（纯 Dart 的 MMDB 读取器 `mmdb_reader.dart` + `geo_locator.dart`）查 `assets/geoip/geoip.metadb`（MetaCubeX / mihomo 的库，`database_type` 为 `Meta-geoip0`）。这个库**没有省、市与运营商**，所以不会显示「上海市 中国联通」那样的详细信息；要详细的，需要另外的库（如 ip2region、纯真 qqwry）|
 | 进程详情 | 无 | **自写**：agent `process.detail`，直接读 `/proc/<pid>/`（命令行、工作目录、可执行文件、环境变量）；应用 `app/lib/monitor/process_detail_panel.dart`，点进程表一行后在表下方展开 | 对标 FinalShell 进程页底部的详情。`ps` 没有工作目录与环境变量，所以直接读 `/proc`。读不到环境变量（非所有者、非 root）时说明原因，不报错 |
-| agent 版本号 | — | `0.2.0` → `0.3.0` | 远端路径按版本分目录（`~/.finalshell/agent/<version>/`），只有升版本才会重新上传新 agent；不升的话，远端会继续跑旧的、没有新方法的 agent |
+| agent 版本号 | — | `0.2.0` → `0.3.0` → … → `0.4.5`（2026-11-30） | 远端路径按版本分目录（`~/.finalshell/agent/<version>/`），只有升版本才会重新上传新 agent；不升的话，远端会继续跑旧的、没有新方法的 agent。**改了 agent 必须同时升 `bin/agent.dart` 的 `_version` 和 `app/lib/session/agent_binaries.dart` 的 `agentVersion`** |
 
 ## 验证汇总
 
 | 内容 | 环境 | 结果 |
 |---|---|---|
-| 单元测试 | — | **1718 个**，全部通过 |
+| 单元测试 | — | **1902 个通过**，3 个按平台跳过（2026-12-01 复测） |
 | ConPTY | Windows 11 | 11 个测试（含 4 个真实进程） |
 | POSIX PTY | Ubuntu 20.04 / Debian 13 | `--self-test` 10 项通过 |
 | 完整 ssh 链路 | 192.168.17.59 | 12 项（含文件读写） |
+| 网络 + 进程详情 | 192.168.17.59 | `network_smoke` 全过 |
+| 守护进程内存 | 192.168.17.59 | 反复扫网络稳定 18.2 MB（早先 110 MB） |
 | 监控 + 进程表 | 192.168.17.59 | 与 FinalShell 截图一致 |
-| **流控** | 192.168.17.59 | 20 MB 输出 → agent RSS **0 增长** |
+| **流控** | 192.168.17.59 | 20 MB 输出：7.0 → 峰值 21.1 MB 后持平（有界；2026-11-30 用 agent 0.4.5 复测，早先记的「0 增长」过高） |
 | **断线保活** | 192.168.17.59 | 拔线 → 重连 → TICK 继续、无丢包 |
 | **渲染性能** | 本机基准 | 静态 60 帧 570ms → **14ms（40.8x）** |
 | 目录传输 | 192.168.17.59 | 三层嵌套上传下载、内容一致 |

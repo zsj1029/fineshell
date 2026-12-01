@@ -70,12 +70,16 @@ class _RawProcess {
     required this.comm,
     required this.memory,
     required this.cpu,
+    required this.startTime,
   });
 
   final int pid;
   final String comm;
   final int memory;
   final double cpu;
+
+  /// 启动时刻，用来判断 pid 有没有被复用（见 [_staticCache]）。
+  final int startTime;
 }
 
 class ProcessService {
@@ -141,48 +145,65 @@ class ProcessService {
   }
 
   /// 读所有进程的 stat，算出内存与当前 CPU 占用。
+  ///
+  /// 直接建 `_RawProcess`，不再先攒一份元组列表再转换：进程多的机器上一轮
+  /// 就是几百个临时对象 ×2，纯属给 GC 添堵。
   List<_RawProcess> _sample() {
     final now = DateTime.now();
     final pageSize = _pageSize ??= Libc.pageSize();
-
-    final ticks = <int, int>{};
-    final raw = <(int, String, int, int)>[];
-    for (final pid in fs.listPids()) {
-      final stat = fs.stat(pid);
-      if (stat == null) continue; // 采样时刚好退出
-      ticks[pid] = stat.cpuTicks;
-      raw.add((pid, stat.comm, stat.rssPages * pageSize, stat.cpuTicks));
-    }
+    final clockTicks = _clockTicks ??= Libc.clockTicks();
 
     final previous = _previousTicks;
     final elapsed = _previousAt == null
         ? 0.0
         : now.difference(_previousAt!).inMilliseconds / 1000.0;
-    final clockTicks = _clockTicks ??= Libc.clockTicks();
-    _previousTicks = ticks;
-    _previousAt = now;
 
-    return [
-      for (final (pid, comm, memory, cpuTicks) in raw)
+    final ticks = <int, int>{};
+    final samples = <_RawProcess>[];
+    for (final pid in fs.listPids()) {
+      final stat = fs.stat(pid);
+      if (stat == null) continue; // 采样时刚好退出
+      ticks[pid] = stat.cpuTicks;
+      samples.add(
         _RawProcess(
           pid: pid,
-          comm: comm,
-          memory: memory,
-          cpu: _cpuPercent(previous?[pid], cpuTicks, elapsed, clockTicks),
+          comm: stat.comm,
+          memory: stat.rssPages * pageSize,
+          cpu: _cpuPercent(
+            previous?[pid],
+            stat.cpuTicks,
+            elapsed,
+            clockTicks,
+          ),
+          startTime: stat.startTime,
         ),
-    ];
+      );
+    }
+
+    _previousTicks = ticks;
+    _previousAt = now;
+    return samples;
   }
 
-  /// uid → 用户名。
+  /// uid → 用户名。`/etc/passwd` 基本不变，读一次就够：早先每 2 秒重新
+  /// 读一遍并 split 整份文件，是进程表这条路径上的固定分配。
+  Map<int, String>? _usersCache;
+
   Map<int, String> _users() {
+    final cached = _usersCache;
+    if (cached != null) return cached;
     try {
-      return parsePasswd(File('/etc/passwd').readAsStringSync());
+      return _usersCache = parsePasswd(File('/etc/passwd').readAsStringSync());
     } on Object {
-      return const {};
+      return _usersCache = const {};
     }
   }
 
   /// 补上显示用的字段：用户名、`名称|命令行`、可执行文件。
+  ///
+  /// **不要把这些缓存起来。** 试过按 `pid + starttime` 缓存，节省了每轮
+  /// 三次文件读，但 439 个进程的字符串要一直留在堆里，稳态从 20.4 MB 涨到
+  /// 30.5 MB——实测出来的负优化。这里每轮新建、用完由 GC 回收更省。
   ProcessEntry _decorate(_RawProcess raw, Map<int, String> users) {
     final uid = fs.uid(raw.pid);
     final args = fs.cmdline(raw.pid).join(' ');

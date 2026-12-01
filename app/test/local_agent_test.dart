@@ -35,7 +35,7 @@ void main() {
 
     final version = await Process.run(path, ['--version']);
     expect(version.exitCode, 0);
-    expect(version.stdout, contains('fs-agent 0.3.9'));
+    expect(version.stdout, contains('fs-agent 0.4.5'));
 
     // 和应用里“本地终端”按钮走同一条路。
     final session = await HostSession.connectLocal(agentExecutable: path);

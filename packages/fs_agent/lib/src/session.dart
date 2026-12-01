@@ -13,6 +13,7 @@ import 'dart:typed_data';
 import 'package:fs_protocol/fs_protocol.dart';
 
 import 'files.dart';
+import 'history.dart';
 import 'metrics.dart';
 import 'network.dart';
 import 'processes.dart';
@@ -25,7 +26,7 @@ class AgentSession {
   AgentSession({
     required this.peer,
     this.protocolVersion = 1,
-    this.agentVersion = '0.3.9',
+    this.agentVersion = '0.4.5',
     this.maxExecOutputBytes = 8 << 20,
     this.isLinked,
   }) {
@@ -59,6 +60,9 @@ class AgentSession {
 
   /// 网络页：监听端口与连接。
   final NetworkService network = NetworkService();
+
+  /// shell 历史命令（读 `~/.bash_history` 等）。
+  final HistoryService history = HistoryService();
 
   /// 指标采集与推送。
   late final MetricsService metrics = MetricsService(
@@ -98,6 +102,7 @@ class AgentSession {
       ...metrics.handlers(),
       ...processes.handlers(),
       ...network.handlers(),
+      ...history.handlers(),
     });
   }
 

@@ -264,18 +264,35 @@ class CpuCollector implements Collector {
     );
   }
 
-  int get _cores {
+  /// 逻辑核心数。**只读一次**：核心数在进程生命周期内不会变，而早先
+  /// 每轮都重新读一遍 `/proc/stat`——`_read()` 已经读过一次，这是第二次。
+  int? _cachedCores;
+
+  int get _cores => _cachedCores ??= _countCores();
+
+  int _countCores() {
     try {
-      return File('/proc/stat')
-              .readAsLinesSync()
-              .where((line) => RegExp(r'^cpu\d').hasMatch(line))
-              .length +
-          1;
+      return countCores(File('/proc/stat').readAsLinesSync());
     } on FileSystemException {
       return 1;
     }
   }
 }
+
+/// 从 `/proc/stat` 的行里数逻辑核心。
+///
+/// 只数 `cpu0`、`cpu1`… 这些**逐核**行；汇总行是 `cpu  user nice …`
+/// （`cpu` 后直接空白），不是核心。用 `\d+\s` 限定，顺带避开将来可能
+/// 出现的 `cpu_idle` 之类扩展行。
+int countCores(List<String> statLines) {
+  var count = 0;
+  for (final line in statLines) {
+    if (_coreLine.hasMatch(line)) count++;
+  }
+  return count;
+}
+
+final RegExp _coreLine = RegExp(r'^cpu\d+\s');
 
 class _CpuTimes {
   const _CpuTimes({
@@ -396,6 +413,9 @@ class DiskUsageCollector implements Collector {
   ///
   /// 跳过伪文件系统（内存文件系统、容器联合挂载、内核接口）：它们的
   /// 「使用率」对运维没有意义，而且容器挂载会让界面一片重复。
+  ///
+  /// 每项同时给出**真实容量**（`avail_<挂载点>` / `size_<挂载点>` 字节）：
+  /// statvfs 一次就读到了，界面要的「可用/大小」不必再跑一次 `df`。
   @override
   Future<Sample> sample() async {
     final String text;
@@ -419,53 +439,65 @@ class DiskUsageCollector implements Collector {
         free: vfs.free,
         available: vfs.available,
       );
+      // 真实容量：可用 / 总量（字节）。和 `df` 的口径一致。
+      sample['avail_${mount.mountPoint}'] = vfs.available;
+      sample['size_${mount.mountPoint}'] = vfs.total;
     }
     return sample;
   }
 
   /// 伪文件系统：`df` 里也会被排除，这里显式列出来。
-  static bool _isPseudoFileSystem(String type) => const {
-    'tmpfs',
-    'devtmpfs',
-    'squashfs',
-    'overlay',
-    'nsfs',
-    'proc',
-    'sysfs',
-    'cgroup',
-    'cgroup2',
-    'devpts',
-    'mqueue',
-    'hugetlbfs',
-    'debugfs',
-    'tracefs',
-    'securityfs',
-    'pstore',
-    'configfs',
-    'fusectl',
-    'autofs',
-    'binfmt_misc',
-    'rpc_pipefs',
-    'selinuxfs',
-    'efivarfs',
-    'ramfs',
-    'bpf',
-  }.contains(type);
+  static bool _isPseudoFileSystem(String type) => isPseudoFileSystem(type);
 
   /// 是不是噪音挂载点。
-  static bool _isNoiseMount(String mount) {
-    const prefixes = [
-      '/snap/',
-      '/var/lib/docker/',
-      '/var/lib/containerd/',
-      '/var/lib/kubelet/',
-      '/run/containerd/',
-    ];
-    for (final prefix in prefixes) {
-      if (mount.startsWith(prefix)) return true;
-    }
-    return false;
+  static bool _isNoiseMount(String mount) => isNoiseMount(mount);
+}
+
+/// 伪文件系统：`df` 里也会被排除，这里显式列出来。
+///
+/// **必须排除 tmpfs / devtmpfs 等**：它们的大小是内存分页，会显示成
+/// `/dev 460M/460M`、`/run 96M/96M` 这种满盘假象，把真正的磁盘挤下去。
+bool isPseudoFileSystem(String type) => const {
+  'tmpfs',
+  'devtmpfs',
+  'squashfs',
+  'overlay',
+  'nsfs',
+  'proc',
+  'sysfs',
+  'cgroup',
+  'cgroup2',
+  'devpts',
+  'mqueue',
+  'hugetlbfs',
+  'debugfs',
+  'tracefs',
+  'securityfs',
+  'pstore',
+  'configfs',
+  'fusectl',
+  'autofs',
+  'binfmt_misc',
+  'rpc_pipefs',
+  'selinuxfs',
+  'efivarfs',
+  'ramfs',
+  'bpf',
+}.contains(type);
+
+/// 是不是噪音挂载点：容器 / snap 的分层挂载，数量多、对运维没意义。
+bool isNoiseMount(String mount) {
+  const prefixes = [
+    '/snap/',
+    '/var/lib/docker/',
+    '/var/lib/containerd/',
+    '/var/lib/kubelet/',
+    '/run/containerd/',
+  ];
+  for (final prefix in prefixes) {
+    if (mount.startsWith(prefix)) return true;
   }
+  return false;
 }
 
 /// 网络：`/proc/net/dev` 的累计字节数；使用率要两次采样相减。

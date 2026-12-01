@@ -8,11 +8,12 @@
 
 | 模块 | 说明 |
 |---|---|
-| **终端** | 多标签、256/真彩色、宽字符、滚动、选择复制、中文输入法、完整快捷键 |
+| **终端** | 多标签、256/真彩色、宽字符、滚动、选择复制、中文输入法、完整快捷键、缩略图、命令栏 |
 | **文件** | 双栏（本机 ↔ 远端）、递归上传下载、进度、失败不留半个文件 |
-| **监控** | CPU / 内存 / 交换 / 网络（按网卡）/ 磁盘 + 进程表 |
+| **监控** | CPU / 内存 / 交换 / 网络（按网卡）/ 磁盘 + 进程表 + 进程详情 |
+| **网络** | 监听 / 连接表、每条连接的收发字节与属主进程、IP 归属地 |
 | **断线保活** | 守护进程持有会话，拔网线重连后终端和命令都还在 |
-| **主机管理** | 分组、编辑、首次连接自动上传远端 agent |
+| **主机管理** | 分组、搜索、编辑、首次连接自动上传远端 agent；密码可加密保存 |
 
 ## 架构
 
@@ -40,8 +41,8 @@ flowchart LR
 ```
 packages/
   fs_protocol/    行协议、续传通道、RPC、流、RemotePath
-  fs_agent/       agent：终端 / 文件 / 传输 / 监控 / 会话守护
-  fs_client/      客户端库
+  fs_agent/       agent：终端 / 文件 / 传输 / 监控 / 网络 / 进程 / 会话守护
+  fs_client/      客户端库（含 agent 自动部署）
   bao_conpty/     第三方（MIT）：Windows ConPTY
   bao_xterm/      第三方（MIT）：xterm.js 的 Dart 移植
 app/              Flutter 桌面应用
@@ -55,10 +56,15 @@ docs/
 ## 构建
 
 ```sh
-# agent（本机）
+# 一条命令：三平台 agent + 收集进资源 + Windows 桌面版
+cd app
+powershell -ExecutionPolicy Bypass -File tool/build_windows.ps1
+# → app/build/windows/x64/runner/Debug/fineshell.exe
+
+# 单独编 agent（本机）
 cd packages/fs_agent && dart run tool/build_agent.dart
 
-# agent（交叉编译到 Linux，用于远端）
+# 交叉编译到 Linux（远端用）
 cd packages/fs_agent
 dart compile exe bin/agent.dart --target-os linux --target-arch x64 \
   -o ../../build/fs-agent-linux-x64
@@ -76,16 +82,20 @@ cd app && flutter run -d windows
 cd packages/fs_protocol && dart test
 cd packages/fs_agent && dart test
 cd packages/fs_client && dart test
+cd packages/bao_conpty && dart test
+cd packages/bao_xterm && dart test
 cd app && flutter test
 ```
 
-共 1729 个测试。
+共 1863 个测试通过（另有 2 个按平台跳过）。`app` 的本地终端测试要用打包的
+agent，先跑 `cd app && dart run tool/collect_agents.dart`（构建脚本会自动做）。
 
 真机验收（需要一台装好 agent 的 Linux 主机）：
 
 ```sh
 dart run packages/fs_client/tool/feature_smoke.dart root@host /tmp/agent
 dart run packages/fs_client/tool/daemon_smoke.dart root@host /tmp/agent   # 断线保活
+dart run packages/fs_client/tool/network_smoke.dart root@host /tmp/agent  # 网络 / 进程详情
 dart run packages/fs_client/tool/flow_smoke.dart  root@host /tmp/agent    # 流控
 dart run packages/fs_client/tool/latency_smoke.dart root@host /tmp/agent  # 首屏延迟
 ```

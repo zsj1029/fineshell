@@ -1,6 +1,8 @@
 // 诊断：agent 进程的 RSS 随「反复调 net.listen」或「大量终端输出」怎么变。
 //
 //   dart run tool/daemon_mem_probe.dart <主机> <agent 路径> net      # 只调 net.listen
+//   dart run tool/daemon_mem_probe.dart <主机> <agent 路径> monitor  # 指标 1s + 进程表 2s（复现监控页）
+//   dart run tool/daemon_mem_probe.dart <主机> <agent 路径> metrics  # 只跑指标流
 //   dart run tool/daemon_mem_probe.dart <主机> <agent 路径> 20       # 20 MB 终端输出
 //
 // RSS 直接读 /proc：exec 起的 shell 的 `$PPID` 就是服务这次会话的 agent
@@ -15,7 +17,7 @@ import 'package:fs_protocol/fs_protocol.dart';
 Future<void> main(List<String> args) async {
   if (args.length < 3) {
     stderr.writeln(
-      '用法：dart run tool/daemon_mem_probe.dart <主机> <agent 路径> net|<MB>',
+      '用法：dart run tool/daemon_mem_probe.dart <主机> <agent 路径> net|monitor|metrics|proc|exec|<MB>',
     );
     exit(64);
   }
@@ -81,6 +83,69 @@ Future<void> main(List<String> args) async {
     await client.connect().timeout(const Duration(seconds: 30));
     stdout.writeln('  宿主进程：${await hostCmdline()}');
     report('基线', await rssKb());
+
+    // 只跑进程表（不订阅指标流）：用来把「进程表」和「采集器」的分配
+    // 分开看。`monitor` 是两者同时跑。
+    if (mode == 'proconly') {
+      final minutes =
+          int.tryParse(Platform.environment['PROBE_MINUTES'] ?? '') ?? 4;
+      final limit =
+          int.tryParse(Platform.environment['PROBE_LIMIT'] ?? '') ?? 300;
+      final watch = Stopwatch()..start();
+      final timer = Timer.periodic(const Duration(seconds: 2), (_) {
+        client.processes(limit: limit).ignore();
+      });
+      for (var i = 1; i <= minutes * 6; i++) {
+        await Future<void>.delayed(const Duration(seconds: 10));
+        report('${watch.elapsed.inSeconds}s', await rssKb());
+      }
+      timer.cancel();
+      await Future<void>.delayed(const Duration(seconds: 10));
+      report('停止后 10s', await rssKb());
+      await client.close();
+      process.kill();
+      exit(0);
+    }
+
+    // 监控页的真实节奏：指标流 1 秒一轮，进程表 2 秒一次。
+    //   monitor 模式 = 两者同时跑（复现「开着监控页内存涨」）
+    //   metrics 模式 = 只跑指标流
+    //   proc 模式    = 只跑进程表
+    if (mode == 'monitor' || mode == 'metrics') {
+      final minutes =
+          int.tryParse(Platform.environment['PROBE_MINUTES'] ?? '') ?? 5;
+      MetricSubscription? metrics;
+      if (mode == 'monitor' || mode == 'metrics') {
+        metrics = await client.subscribeMetrics(intervalMs: 1000);
+      }
+      // 订阅的流要有人消费，否则服务端的未确认队列会一直涨——那测出来的
+      // 就不是「采集」的内存，而是「不消费」的内存。
+      final rows = metrics == null ? null : metrics.rows.listen((_) {});
+      final watch = Stopwatch()..start();
+      // 进程表按 2 秒一次。`PROBE_LIMIT` 可以调成 1000，模拟按名称
+      // 排序时客户端要的那一档（进程多的机器上内存更高）。
+      final limit =
+          int.tryParse(Platform.environment['PROBE_LIMIT'] ?? '') ?? 300;
+      Timer? procTimer;
+      if (mode == 'monitor') {
+        procTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+          client.processes(limit: limit).ignore();
+        });
+      }
+      final rounds = minutes * 6; // 每 10 秒报一次
+      for (var i = 1; i <= rounds; i++) {
+        await Future<void>.delayed(const Duration(seconds: 10));
+        report('${watch.elapsed.inSeconds}s', await rssKb());
+      }
+      procTimer?.cancel();
+      await rows?.cancel();
+      metrics?.cancel();
+      await Future<void>.delayed(const Duration(seconds: 10));
+      report('停止后 10s', await rssKb());
+      await client.close();
+      process.kill();
+      exit(0);
+    }
 
     if (netOnly || mode == 'exec' || mode == 'proc') {
       // 轮次/间隔/报告频率可用环境变量调，长时间轮询测试用。

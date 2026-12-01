@@ -1,7 +1,8 @@
 /// 网络页：监听端口（上半）与所选端口的连接（下半）。还原 FinalShell 的「网络」页。
 ///
-/// 数据每 3 秒从 agent 拉一次（`net.listen`）。没有上传/下载字节数与归属地，见
-/// docs/baocode-comparison.md。
+/// 数据每 3 秒从 agent 拉一次（`net.listen`）。上传/下载是**两次采样之间的
+/// 速率**（字节/秒），不是累计总量——和 FinalShell 一致。第一次取表没有基线，
+/// 速率显示 0，第二轮起才有值。
 library;
 
 import 'dart:async';
@@ -55,8 +56,8 @@ List<NetListener> sortListeners(
     NetListenerSort.remoteAddresses => a.remoteAddresses.compareTo(
       b.remoteAddresses,
     ),
-    NetListenerSort.upload => a.uploadBytes.compareTo(b.uploadBytes),
-    NetListenerSort.download => a.downloadBytes.compareTo(b.downloadBytes),
+    NetListenerSort.upload => a.uploadRate.compareTo(b.uploadRate),
+    NetListenerSort.download => a.downloadRate.compareTo(b.downloadRate),
   };
   final sorted = [...items]
     ..sort((a, b) {
@@ -81,8 +82,8 @@ List<NetConnection> sortConnections(
       (locate?.call(a.remoteAddress) ?? '').compareTo(
         locate?.call(b.remoteAddress) ?? '',
       ),
-    NetConnectionSort.upload => a.uploadBytes.compareTo(b.uploadBytes),
-    NetConnectionSort.download => a.downloadBytes.compareTo(b.downloadBytes),
+    NetConnectionSort.upload => a.uploadRate.compareTo(b.uploadRate),
+    NetConnectionSort.download => a.downloadRate.compareTo(b.downloadRate),
   };
   final sorted = [...items]
     ..sort((a, b) {
@@ -90,6 +91,32 @@ List<NetConnection> sortConnections(
       return result != 0 ? result : a.remotePort.compareTo(b.remotePort);
     });
   return ascending ? sorted : sorted.reversed.toList();
+}
+
+/// 从全部连接里挑出属于 [listener] 的那些，并按方向分组。
+///
+/// - **入站**：别人连到这个监听端口的连接（端口相同，地址通配或一致）；
+/// - **出站**：同一个进程主动连出去的连接。
+///
+/// 只看端口会把出站全漏掉：出站连接的本地端口是临时端口，跟监听端口无关，
+/// 只能靠 pid 归到进程上。FinalShell 的网络页里两者是分开列的。
+({List<NetConnection> inbound, List<NetConnection> outbound})
+connectionsForListener(NetListener listener, List<NetConnection> all) {
+  final wildcard =
+      listener.address == '0.0.0.0' ||
+      listener.address == '::' ||
+      listener.address == '*';
+  final inbound = <NetConnection>[];
+  final outbound = <NetConnection>[];
+  for (final c in all) {
+    if (c.direction == NetDirection.outbound) {
+      if (listener.pid != null && c.pid == listener.pid) outbound.add(c);
+    } else if (c.localPort == listener.port &&
+        (wildcard || c.localAddress == listener.address)) {
+      inbound.add(c);
+    }
+  }
+  return (inbound: inbound, outbound: outbound);
 }
 
 class _NetworkPanelState extends State<NetworkPanel> {
@@ -100,6 +127,9 @@ class _NetworkPanelState extends State<NetworkPanel> {
 
   /// 所选监听的 `地址:端口`；null 表示显示全部连接。
   String? _selected;
+
+  /// 连接区当前看的是入站还是出站。选中某个监听后，下方用页签区分。
+  NetDirection _direction = NetDirection.inbound;
 
   /// 两张表各自的排序状态。
   NetListenerSort _listenerSort = NetListenerSort.port;
@@ -207,13 +237,19 @@ class _NetworkPanelState extends State<NetworkPanel> {
     for (final l in listeners) {
       if (_key(l) == _selected) selected = l;
     }
+
+    // 选中某个监听时，下面分「入站 / 出站」两个页签。
+    // 没选中时显示全部连接，不分页签。
+    final grouped = selected == null
+        ? (inbound: const <NetConnection>[], outbound: const <NetConnection>[])
+        : connectionsForListener(selected, snapshot.connections);
+    final inbound = grouped.inbound;
+    final outbound = grouped.outbound;
+    final shown = selected == null
+        ? snapshot.connections
+        : (_direction == NetDirection.inbound ? inbound : outbound);
     final connections = sortConnections(
-      selected == null
-          ? snapshot.connections
-          : [
-              for (final c in snapshot.connections)
-                if (_owns(selected, c)) c,
-            ],
+      shown,
       _connSort,
       _connAscending,
       locate: (ip) => _geo?.describe(ip) ?? '',
@@ -296,14 +332,21 @@ class _NetworkPanelState extends State<NetworkPanel> {
                           _Cell('${l.port}', 70),
                           _Cell('${l.connections}', 70),
                           _Cell('${l.remoteAddresses}', 70),
-                          _Cell(formatBytes(l.uploadBytes), 80),
-                          _Cell(formatBytes(l.downloadBytes), 80),
+                          _Cell(formatRate(l.uploadRate), 80),
+                          _Cell(formatRate(l.downloadRate), 80),
                         ],
                       ),
                   ],
                 ),
         ),
         Container(height: 1, color: themeColors['panel.border']),
+        if (selected != null)
+          _DirectionTabs(
+            selected: _direction,
+            inbound: inbound.length,
+            outbound: outbound.length,
+            onSelect: (direction) => setState(() => _direction = direction),
+          ),
         _Header([
           _Col(
             '本地地址',
@@ -347,10 +390,16 @@ class _NetworkPanelState extends State<NetworkPanel> {
             active: _connSort == NetConnectionSort.download,
             ascending: _connAscending,
           ),
-        ], trailing: selected == null ? '全部连接' : '所选端口的连接'),
+        ], trailing: selected == null ? '全部连接' : '${selected.name ?? selected.address}:${selected.port}'),
         Expanded(
           child: connections.isEmpty
-              ? const _Centered('没有已建立的连接')
+              ? _Centered(
+                  selected == null
+                      ? '没有已建立的连接'
+                      : _direction == NetDirection.inbound
+                      ? '这个端口没有入站连接'
+                      : '这个进程没有出站连接',
+                )
               : ListView(
                   children: [
                     for (final c in connections)
@@ -362,8 +411,8 @@ class _NetworkPanelState extends State<NetworkPanel> {
                           _Cell(c.remoteAddress, 180),
                           _Cell('${c.remotePort}', 90),
                           _Cell(_geo?.describe(c.remoteAddress) ?? '—', 110),
-                          _Cell(formatBytes(c.uploadBytes), 80),
-                          _Cell(formatBytes(c.downloadBytes), 80),
+                          _Cell(formatRate(c.uploadRate), 80),
+                          _Cell(formatRate(c.downloadRate), 80),
                         ],
                       ),
                   ],
@@ -374,13 +423,68 @@ class _NetworkPanelState extends State<NetworkPanel> {
   }
 
   static String _key(NetListener l) => '${l.address}:${l.port}';
+}
 
-  /// 与 agent 的 `listenerOwns` 同一规则：端口相同，且监听地址是通配或与本地地址相同。
-  static bool _owns(NetListener l, NetConnection c) {
-    if (c.localPort != l.port) return false;
-    final wildcard =
-        l.address == '0.0.0.0' || l.address == '::' || l.address == '*';
-    return wildcard || c.localAddress == l.address;
+/// 连接区的「入站 / 出站」页签。只在选中某个监听时出现。
+class _DirectionTabs extends StatelessWidget {
+  const _DirectionTabs({
+    required this.selected,
+    required this.inbound,
+    required this.outbound,
+    required this.onSelect,
+  });
+
+  final NetDirection selected;
+  final int inbound;
+  final int outbound;
+  final ValueChanged<NetDirection> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 26,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      color: themeColors['editorGroupHeader.tabsBackground'],
+      child: Row(
+        children: [
+          _tab('入站', inbound, NetDirection.inbound),
+          const SizedBox(width: 2),
+          _tab('出站', outbound, NetDirection.outbound),
+        ],
+      ),
+    );
+  }
+
+  Widget _tab(String label, int count, NetDirection direction) {
+    final active = selected == direction;
+    return InkWell(
+      onTap: () => onSelect(direction),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        height: 26,
+        decoration: BoxDecoration(
+          color: active ? themeColors['editor.background'] : null,
+          border: Border(
+            bottom: BorderSide(
+              color: active ? themeColors['focusBorder'] : Colors.transparent,
+              width: 2,
+            ),
+          ),
+        ),
+        child: Center(
+          widthFactor: 1,
+          child: Text(
+            '$label ($count)',
+            style: TextStyle(
+              fontSize: 11,
+              color: active
+                  ? themeColors['foreground']
+                  : themeColors['descriptionForeground'],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -536,6 +640,15 @@ String formatBytes(int bytes) {
     unit++;
   }
   return unit == 0 ? '$bytes B' : '${value.toStringAsFixed(1)} ${units[unit]}';
+}
+
+/// 每秒字节数 → 人读的速率（`1.2 MB/s`）。0 显示 `0`。
+///
+/// 和 [formatBytes] 分开：速率后面必须带 `/s`，否则用户会把它当成累计总量——
+/// 这正是之前网络页的一个错误。
+String formatRate(int bytesPerSecond) {
+  if (bytesPerSecond <= 0) return '0';
+  return '${formatBytes(bytesPerSecond)}/s';
 }
 
 class _Cell {
